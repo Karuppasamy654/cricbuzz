@@ -1,0 +1,68 @@
+import http from 'node:http';
+import { createApp } from './app.js';
+import { getConfig } from './config.js';
+import { connectDb, disconnectDb } from './db/connect.js';
+import { logger } from './logger.js';
+import { ensureAllIndexes } from './models/index.js';
+import { seedAdminUser } from './services/auth.js';
+import { reconcileLastSeq, seedMatches } from './services/matches.js';
+import { getDemoSimulator } from './simulator/index.js';
+
+async function main() {
+  const config = getConfig();
+  await connectDb(config.MONGODB_URI);
+  await ensureAllIndexes();
+  await seedAdminUser();
+  await seedMatches();
+  await reconcileLastSeq();
+
+  const simulator = getDemoSimulator(config.SIMULATOR_INTERVAL_MS);
+  if (config.SIMULATOR_AUTOSTART) {
+    simulator.start();
+  }
+
+  const app = createApp();
+  const server = http.createServer(app);
+
+  server.listen(config.PORT, () => {
+    logger.info('Krikbuzz Live server started', {
+      port: config.PORT,
+      env: config.NODE_ENV
+    });
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info('Shutting down gracefully', { signal });
+    simulator.stop();
+
+    server.close(async (err) => {
+      if (err) {
+        logger.error('Error closing HTTP server', { error: err.message });
+      }
+      await disconnectDb().catch((dbErr) => {
+        logger.error('Error disconnecting MongoDB', {
+          error: dbErr instanceof Error ? dbErr.message : String(dbErr)
+        });
+      });
+      process.exit(err ? 1 : 0);
+    });
+
+    setTimeout(() => {
+      logger.error('Forced shutdown after timeout');
+      process.exit(1);
+    }, 10000).unref();
+  };
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+main().catch((err) => {
+  logger.error('Fatal startup error', {
+    error: err instanceof Error ? err.message : String(err)
+  });
+  process.exit(1);
+});
