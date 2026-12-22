@@ -7,6 +7,7 @@ import { ensureAllIndexes } from './models/index.js';
 import { seedAdminUser } from './services/auth.js';
 import { reconcileLastSeq, seedMatches } from './services/matches.js';
 import { getDemoSimulator } from './simulator/index.js';
+import { attachWebSocketHub } from './ws/hub.js';
 
 async function main() {
   const config = getConfig();
@@ -23,6 +24,7 @@ async function main() {
 
   const app = createApp();
   const server = http.createServer(app);
+  const wsHub = attachWebSocketHub(server);
 
   server.listen(config.PORT, () => {
     logger.info('Krikbuzz Live server started', {
@@ -37,6 +39,11 @@ async function main() {
     shuttingDown = true;
     logger.info('Shutting down gracefully', { signal });
     simulator.stop();
+    await wsHub.close().catch((wsErr) => {
+      logger.error('Error closing WebSocket hub', {
+        error: wsErr instanceof Error ? wsErr.message : String(wsErr)
+      });
+    });
 
     server.close(async (err) => {
       if (err) {

@@ -2,6 +2,7 @@
   "name": "krikbuzz-live",
   "private": true,
   "version": "0.1.0",
+  "type": "module",
   "description": "Krikbuzz Live - real-time cricket match centre (MERN)",
   "scripts": {
     "install:all": "npm --prefix server install && npm --prefix client install",
@@ -11,6 +12,7 @@
     "start": "npm --prefix server run start",
     "test": "npm --prefix server run test",
     "test:server": "npm --prefix server run test",
+    "loadtest": "node scripts/loadtest.js",
     "db:up": "docker compose up -d mongo",
     "db:down": "docker compose down"
   }
