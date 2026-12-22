@@ -6,9 +6,14 @@ import WebSocket from 'ws';
 import { createApp } from '../src/app.js';
 import { resetConfigCache } from '../src/config.js';
 import { connectDb, disconnectDb } from '../src/db/connect.js';
-import { ensureAllIndexes } from '../src/models/index.js';
+import { Ball, ensureAllIndexes, Match } from '../src/models/index.js';
 import { seedAdminUser } from '../src/services/auth.js';
-import { DEMO_MATCH_ID, seedMatches } from '../src/services/matches.js';
+import {
+  DEMO_MATCH_ID,
+  getBallsBatchSince,
+  REPLAY_BATCH_SIZE,
+  seedMatches
+} from '../src/services/matches.js';
 import { MatchSimulator } from '../src/simulator/index.js';
 import {
   attachWebSocketHub,
@@ -319,5 +324,79 @@ describe('WebSocket hub integration with Express + MongoDB + Simulator (Phase 3)
     const msgs2 = await catchup.done;
     expect(msgs2.map((m) => m.seq)).toEqual([5, 6]);
     ws2.close();
+  });
+
+  it('streams replay in batches of 500 (>500 balls) with zero gaps and strict order', async () => {
+    const batchMatchId = 'batched-replay';
+    const totalBalls = 1250;
+    await Match.create({
+      _id: batchMatchId,
+      title: 'Batched Replay Match',
+      teams: {
+        teamA: 'A',
+        teamB: 'B',
+        teamAShort: 'A',
+        teamBShort: 'B',
+        innings1Team: 'A',
+        innings2Team: 'B'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: totalBalls,
+      cycle: 1,
+      currentInnings: 1
+    });
+
+    const bulk = Array.from({ length: totalBalls }, (_, i) => {
+      const seq = i + 1;
+      return {
+        matchId: batchMatchId,
+        seq,
+        cycle: 1,
+        innings: 1,
+        over: Math.floor(i / 6),
+        ballInOver: (i % 6) + 1,
+        legal: true,
+        batter: 'Aarav Kulkarni',
+        bowler: 'Sandeep Murthy',
+        runsBat: seq % 4,
+        extras: 0,
+        extraType: null,
+        wicket: false
+      };
+    });
+    await Ball.insertMany(bulk, { ordered: true });
+
+    const batchCalls = [];
+    const batchServer = http.createServer();
+    const batchHub = attachWebSocketHub(batchServer, {
+      heartbeatIntervalMs: 60_000,
+      replayBatchSize: REPLAY_BATCH_SIZE,
+      fetchBallsBatchSince: async (matchId, since, size) => {
+        const res = await getBallsBatchSince(matchId, since, size);
+        batchCalls.push({ since, size, returned: res.length });
+        return res;
+      }
+    });
+    const batchPort = await listenRandomPort(batchServer);
+    const ws = new WebSocket(`ws://127.0.0.1:${batchPort}/ws?matchId=${batchMatchId}&since=0`);
+
+    try {
+      const msgs = await collectMessages(ws, (arr) => arr.length >= totalBalls).done;
+      expect(msgs.length).toBe(totalBalls);
+      for (let i = 0; i < totalBalls; i++) {
+        expect(msgs[i].type).toBe('ball');
+        expect(msgs[i].seq).toBe(i + 1);
+      }
+      expect(batchCalls).toEqual([
+        { since: 0, size: 500, returned: 500 },
+        { since: 500, size: 500, returned: 500 },
+        { since: 1000, size: 500, returned: 250 }
+      ]);
+    } finally {
+      ws.close();
+      await batchHub.close();
+      await new Promise((r) => batchServer.close(r));
+    }
   });
 });

@@ -9,7 +9,8 @@ import {
   getBallsSince,
   getMatchDetails,
   getMatchList,
-  getMatchOrThrow
+  getMatchOrThrow,
+  MAX_BALLS_LIMIT
 } from '../services/matches.js';
 import { getDemoSimulator } from '../simulator/index.js';
 
@@ -19,7 +20,15 @@ const ballsQuerySchema = z.object({
     .optional()
     .transform((v) => (v === undefined || v === '' ? '0' : v))
     .refine((v) => /^\d+$/.test(v), { message: 'since must be a non-negative integer' })
-    .transform((v) => Number.parseInt(v, 10))
+    .transform((v) => Number.parseInt(v, 10)),
+  limit: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? String(MAX_BALLS_LIMIT) : v))
+    .refine((v) => /^\d+$/.test(v) && Number.parseInt(v, 10) >= 1, {
+      message: 'limit must be a positive integer'
+    })
+    .transform((v) => Math.min(MAX_BALLS_LIMIT, Number.parseInt(v, 10)))
 });
 
 const simulateBodySchema = z
@@ -51,7 +60,7 @@ matchesRouter.get('/:id', async (req, res, next) => {
 
 matchesRouter.get('/:id/balls', validateQuery(ballsQuerySchema), async (req, res, next) => {
   try {
-    const balls = await getBallsSince(req.params.id, req.query.since);
+    const balls = await getBallsSince(req.params.id, req.query.since, req.query.limit);
     res.status(200).json({ balls });
   } catch (err) {
     next(err);

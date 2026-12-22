@@ -6,6 +6,11 @@ const overResultSchema = new mongoose.Schema(
       type: String,
       required: true
     },
+    cycle: {
+      type: Number,
+      default: 1,
+      min: 1
+    },
     innings: {
       type: Number,
       enum: [1, 2],

@@ -5,12 +5,14 @@ import { createApp } from '../src/app.js';
 import { getConfig, resetConfigCache } from '../src/config.js';
 import { connectDb, disconnectDb } from '../src/db/connect.js';
 import { matchEvents } from '../src/events.js';
-import { Ball, ensureAllIndexes, Match } from '../src/models/index.js';
+import { Ball, ensureAllIndexes, Match, OverResult } from '../src/models/index.js';
 import { seedAdminUser } from '../src/services/auth.js';
 import {
   appendBallAtomic,
   CLASSIC_MATCH_ID,
   DEMO_MATCH_ID,
+  MAX_BALLS_LIMIT,
+  pruneOldCycles,
   reconcileLastSeq,
   seedMatches
 } from '../src/services/matches.js';
@@ -302,5 +304,139 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
       wicket: false
     });
     expect(nextBall.seq).toBe(actualMax + 1);
+  });
+
+  it('pruneOldCycles keeps only the most recent 20 cycles without touching lastSeq', async () => {
+    const retentionMatchId = 'retention-test';
+    await Match.create({
+      _id: retentionMatchId,
+      title: 'Retention Test',
+      teams: {
+        teamA: 'A',
+        teamB: 'B',
+        teamAShort: 'A',
+        teamBShort: 'B',
+        innings1Team: 'A',
+        innings2Team: 'B'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: 25,
+      cycle: 25,
+      currentInnings: 1
+    });
+
+    const ballDocs = [];
+    const overDocs = [];
+    for (let cycle = 1; cycle <= 25; cycle++) {
+      ballDocs.push({
+        matchId: retentionMatchId,
+        seq: cycle,
+        cycle,
+        innings: 1,
+        over: 0,
+        ballInOver: 1,
+        legal: true,
+        batter: 'Aarav',
+        bowler: 'Sandeep',
+        runsBat: 1,
+        extras: 0,
+        extraType: null,
+        wicket: false
+      });
+      overDocs.push({
+        matchId: retentionMatchId,
+        cycle,
+        innings: 1,
+        over: cycle - 1,
+        runs: 6,
+        bucket: '6-10'
+      });
+    }
+    await Ball.insertMany(ballDocs);
+    await OverResult.insertMany(overDocs);
+
+    const pruned = await pruneOldCycles(retentionMatchId, 25, 20);
+    expect(pruned).toEqual({ deletedBalls: 5, deletedOverResults: 5, minCycleToKeep: 6 });
+
+    const remainingBalls = await Ball.find({ matchId: retentionMatchId }).sort({ seq: 1 }).lean();
+    const remainingOvers = await OverResult.find({ matchId: retentionMatchId })
+      .sort({ cycle: 1 })
+      .lean();
+    expect(remainingBalls.map((b) => b.cycle)).toEqual(Array.from({ length: 20 }, (_, i) => i + 6));
+    expect(remainingOvers.map((o) => o.cycle)).toEqual(Array.from({ length: 20 }, (_, i) => i + 6));
+
+    const matchAfter = await Match.findById(retentionMatchId).lean();
+    expect(matchAfter.lastSeq).toBe(25);
+
+    const next = await appendBallAtomic(retentionMatchId, {
+      cycle: 25,
+      innings: 1,
+      over: 0,
+      ballInOver: 2,
+      legal: true,
+      batter: 'Aarav',
+      bowler: 'Sandeep',
+      runsBat: 4,
+      extras: 0,
+      extraType: null,
+      wicket: false
+    });
+    expect(next.seq).toBe(26);
+  });
+
+  it('GET /api/matches/:id/balls caps response at 5000 balls and supports paging by since', async () => {
+    const capMatchId = 'cap-test';
+    const total = MAX_BALLS_LIMIT + 5;
+    await Match.create({
+      _id: capMatchId,
+      title: 'Cap Test',
+      teams: {
+        teamA: 'A',
+        teamB: 'B',
+        teamAShort: 'A',
+        teamBShort: 'B',
+        innings1Team: 'A',
+        innings2Team: 'B'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: total,
+      cycle: 1,
+      currentInnings: 1
+    });
+
+    const bulk = Array.from({ length: total }, (_, i) => ({
+      matchId: capMatchId,
+      seq: i + 1,
+      cycle: 1,
+      innings: 1,
+      over: Math.floor(i / 6),
+      ballInOver: (i % 6) + 1,
+      legal: true,
+      batter: 'Aarav',
+      bowler: 'Sandeep',
+      runsBat: 0,
+      extras: 0,
+      extraType: null,
+      wicket: false
+    }));
+    await Ball.insertMany(bulk, { ordered: true });
+
+    const page1 = await request(app).get(`/api/matches/${capMatchId}/balls?since=0`);
+    expect(page1.status).toBe(200);
+    expect(page1.body.balls.length).toBe(MAX_BALLS_LIMIT);
+    expect(page1.body.balls[0].seq).toBe(1);
+    expect(page1.body.balls[MAX_BALLS_LIMIT - 1].seq).toBe(MAX_BALLS_LIMIT);
+
+    const page2 = await request(app).get(`/api/matches/${capMatchId}/balls?since=${MAX_BALLS_LIMIT}`);
+    expect(page2.status).toBe(200);
+    expect(page2.body.balls.map((b) => b.seq)).toEqual([5001, 5002, 5003, 5004, 5005]);
+
+    // Optional limit parameter is also validated and capped.
+    expect((await request(app).get(`/api/matches/${capMatchId}/balls?limit=0`)).status).toBe(400);
+    const limited = await request(app).get(`/api/matches/${capMatchId}/balls?since=0&limit=3`);
+    expect(limited.status).toBe(200);
+    expect(limited.body.balls.map((b) => b.seq)).toEqual([1, 2, 3]);
   });
 });

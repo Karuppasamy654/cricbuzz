@@ -1,7 +1,7 @@
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Ball, Match } from '../models/index.js';
-import { appendBallAtomic, DEMO_MATCH_ID } from '../services/matches.js';
+import { appendBallAtomic, DEMO_MATCH_ID, pruneOldCycles } from '../services/matches.js';
 import { DEMO_TEAMS } from '../services/rosters.js';
 import { computeScorecard } from '../services/scorecard.js';
 
@@ -183,6 +183,14 @@ export class MatchSimulator {
         lastSeq: updated.lastSeq
       });
 
+      // Retain only the most recent 20 cycles; never modifies lastSeq.
+      await pruneOldCycles(this.matchId, updated.cycle).catch((err) => {
+        logger.warn('Failed to prune old cycles after restart', {
+          matchId: this.matchId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      });
+
       return updated;
     });
   }
@@ -223,6 +231,14 @@ export class MatchSimulator {
         },
         { new: true }
       ).lean();
+
+      // Retain only the most recent 20 cycles; never modifies lastSeq.
+      await pruneOldCycles(this.matchId, match.cycle).catch((err) => {
+        logger.warn('Failed to prune old cycles on auto-loop', {
+          matchId: this.matchId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      });
     }
 
     const cycle = match.cycle || 1;

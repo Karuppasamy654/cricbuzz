@@ -1,11 +1,14 @@
 import { AppError, isDuplicateKeyError } from '../errors.js';
 import { logger } from '../logger.js';
-import { Ball, Match } from '../models/index.js';
+import { Ball, Match, OverResult } from '../models/index.js';
 import { CLASSIC_TEAMS, DEMO_TEAMS } from './rosters.js';
 import { computeScorecard } from './scorecard.js';
 
 export const DEMO_MATCH_ID = 'demo';
 export const CLASSIC_MATCH_ID = 'classic-1';
+export const REPLAY_BATCH_SIZE = 500;
+export const MAX_BALLS_LIMIT = 5000;
+export const DEMO_RETENTION_CYCLES = 20;
 
 /**
  * Formats a persisted Ball lean document into a clean API / WS payload.
@@ -367,10 +370,53 @@ export async function getMatchDetails(matchId) {
   };
 }
 
-export async function getBallsSince(matchId, since = 0) {
-  await getMatchOrThrow(matchId);
+/**
+ * Retention policy for the looping `demo` match: keeps only the most recent
+ * `keepCycles` cycles of balls and their overResults. NEVER modifies
+ * `matches.lastSeq` so `seq` remains strictly increasing forever.
+ */
+export async function pruneOldCycles(matchId, currentCycle, keepCycles = DEMO_RETENTION_CYCLES) {
+  const minCycleToKeep = currentCycle - keepCycles + 1;
+  if (minCycleToKeep <= 1) {
+    return { deletedBalls: 0, deletedOverResults: 0, minCycleToKeep: 1 };
+  }
+
+  const [ballRes, overRes] = await Promise.all([
+    Ball.deleteMany({ matchId, cycle: { $lt: minCycleToKeep } }),
+    OverResult.deleteMany({ matchId, cycle: { $lt: minCycleToKeep } })
+  ]);
+
+  const deletedBalls = ballRes.deletedCount || 0;
+  const deletedOverResults = overRes.deletedCount || 0;
+
+  if (deletedBalls > 0 || deletedOverResults > 0) {
+    logger.info('Pruned old demo match cycles', {
+      matchId,
+      minCycleToKeep,
+      deletedBalls,
+      deletedOverResults
+    });
+  }
+
+  return { deletedBalls, deletedOverResults, minCycleToKeep };
+}
+
+/**
+ * Fetches a single bounded replay batch ordered ascending by seq.
+ * Used by the WebSocket hub cursor loop to stream replay without loading
+ * an entire match history into memory.
+ */
+export async function getBallsBatchSince(matchId, since = 0, batchSize = REPLAY_BATCH_SIZE) {
+  const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(batchSize)));
   const docs = await Ball.find({ matchId, seq: { $gt: since } })
     .sort({ seq: 1 })
+    .limit(safeLimit)
     .lean();
   return docs.map(serializeBall);
+}
+
+export async function getBallsSince(matchId, since = 0, limit = MAX_BALLS_LIMIT) {
+  await getMatchOrThrow(matchId);
+  const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(limit)));
+  return getBallsBatchSince(matchId, since, safeLimit);
 }

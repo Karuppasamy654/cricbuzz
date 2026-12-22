@@ -2,7 +2,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Match } from '../models/index.js';
-import { getBallsSince } from '../services/matches.js';
+import { getBallsBatchSince, REPLAY_BATCH_SIZE } from '../services/matches.js';
 
 export const WS_CLOSE_BAD_REQUEST = 4000;
 export const WS_CLOSE_UNKNOWN_MATCH = 4004;
@@ -44,9 +44,8 @@ async function defaultMatchExists(matchId) {
   return Boolean(doc);
 }
 
-async function defaultFetchBallsSince(matchId, since) {
-  // Use Match existence checked separately; return balls sorted seq asc.
-  return getBallsSince(matchId, since);
+async function defaultFetchBallsBatchSince(matchId, since, batchSize) {
+  return getBallsBatchSince(matchId, since, batchSize);
 }
 
 /**
@@ -83,8 +82,14 @@ export class MatchWebSocketHub {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
     this.maxBufferedAmount = options.maxBufferedAmount ?? DEFAULT_MAX_BUFFERED_AMOUNT;
     this.maxBufferItems = options.maxBufferItems ?? DEFAULT_MAX_BUFFER_ITEMS;
+    this.replayBatchSize = options.replayBatchSize ?? REPLAY_BATCH_SIZE;
     this.matchExists = options.matchExists || defaultMatchExists;
-    this.fetchBallsSince = options.fetchBallsSince || defaultFetchBallsSince;
+    this.fetchBallsBatchSince =
+      options.fetchBallsBatchSince ||
+      (options.fetchBallsSince
+        ? async (matchId, since) => options.fetchBallsSince(matchId, since)
+        : defaultFetchBallsBatchSince);
+    this.usingSingleShotReplay = Boolean(options.fetchBallsSince && !options.fetchBallsBatchSince);
     this.events = options.events || matchEvents;
 
     /** @type {Map<string, Set<object>>} matchId -> Set<ClientState> */
@@ -264,25 +269,48 @@ export class MatchWebSocketHub {
         return;
       }
 
-      // Step 3: Fetch missed balls strictly greater than `since`, ordered ascending.
-      const missedBalls = await this.fetchBallsSince(matchId, since);
-      if (client.closed || ws.readyState !== WebSocket.OPEN) {
-        this.#removeClient(client);
-        return;
-      }
-
-      // Step 4: Send replayed balls in ascending seq order.
-      for (const ball of missedBalls) {
+      // Step 3 & 4: Stream missed balls in bounded cursor batches of 500,
+      // respecting backpressure and yielding between batches so live traffic
+      // and heartbeats are never starved.
+      let cursor = since;
+      while (true) {
         if (client.closed || ws.readyState !== WebSocket.OPEN) {
           this.#removeClient(client);
           return;
         }
-        if (typeof ball.seq !== 'number' || ball.seq <= client.lastSentSeq) continue;
 
-        const ballTs = ball.createdAt ? new Date(ball.createdAt).getTime() : Date.now();
-        const payload = serializeBallMessage(ball, Number.isFinite(ballTs) ? ballTs : Date.now());
-        if (!this.#sendWithBackpressure(client, payload)) return;
-        client.lastSentSeq = ball.seq;
+        const batch = await this.fetchBallsBatchSince(matchId, cursor, this.replayBatchSize);
+        if (client.closed || ws.readyState !== WebSocket.OPEN) {
+          this.#removeClient(client);
+          return;
+        }
+
+        if (!batch || batch.length === 0) break;
+
+        let advanced = false;
+        for (const ball of batch) {
+          if (client.closed || ws.readyState !== WebSocket.OPEN) {
+            this.#removeClient(client);
+            return;
+          }
+          if (typeof ball.seq !== 'number' || ball.seq <= client.lastSentSeq) continue;
+
+          const ballTs = ball.createdAt ? new Date(ball.createdAt).getTime() : Date.now();
+          const payload = serializeBallMessage(ball, Number.isFinite(ballTs) ? ballTs : Date.now());
+          if (!this.#sendWithBackpressure(client, payload)) return;
+          client.lastSentSeq = ball.seq;
+          cursor = ball.seq;
+          advanced = true;
+        }
+
+        // Stop if legacy single-shot fetcher was used, final partial batch reached,
+        // or cursor made no forward progress.
+        if (this.usingSingleShotReplay || batch.length < this.replayBatchSize || !advanced) {
+          break;
+        }
+
+        // Yield to the event loop between batches so heartbeats/live broadcasts proceed.
+        await new Promise((resolve) => setImmediate(resolve));
       }
 
       // Step 5: Flush live events buffered during replay, de-duping balls by seq.
