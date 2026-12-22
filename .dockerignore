@@ -1,0 +1,23 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Dependencies & caches
+node_modules/
+server/node_modules/
+client/node_modules/
+.cache/
+coverage/
+
+# Build output (rebuilt inside Docker stages)
+client/dist/
+dist/
+build/
+
+# Git & docs/dev noise
+.git/
+.gitignore
+*.log
+.DS_Store
+Thumbs.db

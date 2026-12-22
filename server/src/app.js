@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -8,12 +11,32 @@ import { authRouter } from './routes/auth.js';
 import { healthRouter } from './routes/health.js';
 import { matchesRouter } from './routes/matches.js';
 
-export function createApp() {
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_CLIENT_DIST = path.resolve(__dirname, '../../client/dist');
+
+export function createApp(options = {}) {
   const config = getConfig();
   const app = express();
+  const clientDistDir = options.clientDistDir || DEFAULT_CLIENT_DIST;
 
   app.disable('x-powered-by');
-  app.use(helmet());
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          connectSrc: ["'self'", 'ws:', 'wss:'],
+          fontSrc: ["'self'", 'data:'],
+          objectSrc: ["'none'"],
+          upgradeInsecureRequests: null
+        }
+      },
+      crossOriginEmbedderPolicy: false
+    })
+  );
 
   const allowedOrigins = config.CORS_ORIGIN.split(',')
     .map((o) => o.trim())
@@ -55,6 +78,28 @@ export function createApp() {
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
+
+  // Serve built React app in production (or whenever client/dist is present).
+  // SPA fallback explicitly ignores /api and /ws so it never hijacks backend routes.
+  const indexHtmlPath = path.join(clientDistDir, 'index.html');
+  const shouldServeClient =
+    (options.serveStatic ?? config.NODE_ENV === 'production') && fs.existsSync(indexHtmlPath);
+
+  if (shouldServeClient) {
+    app.use(express.static(clientDistDir, { index: false }));
+    app.get('*', (req, res, next) => {
+      if (
+        req.path === '/api' ||
+        req.path.startsWith('/api/') ||
+        req.path === '/ws' ||
+        req.path.startsWith('/ws/')
+      ) {
+        next();
+        return;
+      }
+      res.sendFile(indexHtmlPath);
+    });
+  }
 
   // Global error handler
   app.use((err, _req, res, _next) => {

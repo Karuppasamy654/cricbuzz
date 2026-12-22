@@ -26,7 +26,7 @@ async function main() {
   const server = http.createServer(app);
   const wsHub = attachWebSocketHub(server);
 
-  server.listen(config.PORT, () => {
+  server.listen(config.PORT, '0.0.0.0', () => {
     logger.info('Krikbuzz Live server started', {
       port: config.PORT,
       env: config.NODE_ENV

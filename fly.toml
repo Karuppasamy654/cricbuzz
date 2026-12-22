@@ -1,0 +1,40 @@
+# Fly.io configuration for Krikbuzz Live (always-on single process)
+# No secrets belong in this file. Set secrets via `fly secrets set`.
+
+app = "krikbuzz-live"
+primary_region = "bom"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  PORT = "8080"
+  SIMULATOR_INTERVAL_MS = "3000"
+  SIMULATOR_AUTOSTART = "true"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Keep 1 machine always running so the live demo simulator & WebSockets never sleep.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 500
+    hard_limit = 1000
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "15s"
+    method = "GET"
+    path = "/api/health"
+    protocol = "http"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
