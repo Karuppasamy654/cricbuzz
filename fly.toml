@@ -1,8 +1,8 @@
 # Fly.io configuration for Krikbuzz Live (always-on single process)
 # No secrets belong in this file. Set secrets via `fly secrets set`.
 
-app = "krikbuzz-live"
-primary_region = "bom"
+app = "krikbuzz-live-karuppasamy"
+primary_region = "sin"
 
 [build]
   dockerfile = "Dockerfile"

@@ -1,10 +1,10 @@
 # WebSocket Load Test Results
 
-- **Date (UTC):** 2026-12-22T13:30:41.464Z
-- **Target:** `ws://127.0.0.1:4097/ws?matchId=demo`
+- **Date (UTC):** 2026-12-22T14:21:03.050Z
+- **Target:** `wss://krikbuzz-live-karuppasamy.fly.dev/ws?matchId=demo`
 - **Clients:** 50 (15 randomly disconnected & reconnected with `since=<lastSeq>`)
-- **Duration:** 10s
-- **Authoritative Max Seq:** 51
+- **Duration:** 60s
+- **Authoritative Max Seq:** 54
 
 ## Summary
 
@@ -22,7 +22,7 @@
 
 | Samples | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) |
 | --- | --- | --- | --- | --- | --- |
-| 2149 | 0 | 7.9 | 5 | 13 | 285 |
+| 904 | 8573 | 8752.1 | 8684 | 9406 | 9609 |
 
 ## How to Reproduce
 
