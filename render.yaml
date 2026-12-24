@@ -1,0 +1,49 @@
+# Render Blueprint for Krikbuzz Live (Rs. 0 / Free tier, single process)
+# Uses the existing multi-stage Dockerfile (builds React UI + runs Express + WS + demo simulator).
+# No secrets belong in this file. Set all `sync: false` values in the Render Dashboard.
+# Note: Free Web Services sleep after 15 minutes of inactivity (~1 min cold start) and use 0.1 CPU / 512 MB RAM.
+
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Render terminates TLS at its single reverse proxy hop before forwarding to the container.
+      - key: TRUST_PROXY
+        value: "1"
+      - key: SIMULATOR_INTERVAL_MS
+        value: "3000"
+      - key: SIMULATOR_AUTOSTART
+        value: "true"
+      - key: JWT_EXPIRES_IN
+        value: 24h
+      - key: ADMIN_NAME
+        value: Match Admin
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: LLM_TIMEOUT_COMMENTARY_MS
+        value: "3000"
+      - key: LLM_TIMEOUT_ASK_MS
+        value: "6000"
+      - key: LLM_TIMEOUT_MODERATION_MS
+        value: "3000"
+      # Set these in the Render Dashboard (never commit secret values):
+      - key: CORS_ORIGIN
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

@@ -5,6 +5,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import { callGeminiText, parseGeminiHttpError } from '../src/ai/llm.js';
 import { createApp } from '../src/app.js';
 import { collectAllowedNumbers, extractNumbers, validateNumericalClaims } from '../src/ai/facts.js';
 import { resetConfigCache } from '../src/config.js';
@@ -421,6 +422,66 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
       ]);
     } finally {
       ws.close();
+    }
+  });
+
+  it('Gemini client uses gemini-3.8-flash without deprecated temperature and parses/redacts non-2xx errors', async () => {
+    const fakeKey = 'TEST_FAKE_KEY_987654321';
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevModel = process.env.GEMINI_MODEL;
+    const prevFetch = globalThis.fetch;
+
+    process.env.GEMINI_API_KEY = fakeKey;
+    delete process.env.GEMINI_MODEL;
+    resetConfigCache();
+
+    let capturedUrl = '';
+    let capturedBody = null;
+    try {
+      // 1. JSON error body echoing key must be parsed and redacted.
+      globalThis.fetch = async (url, init) => {
+        capturedUrl = String(url);
+        capturedBody = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: 'INVALID_ARGUMENT',
+              message: `Bad request for key=${fakeKey}`
+            }
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      await expect(
+        callGeminiText({ prompt: 'Hello', systemInstruction: 'Be concise.', timeoutMs: 2000 })
+      ).rejects.toMatchObject({
+        code: 'LLM_HTTP_ERROR',
+        status: 400,
+        message: 'Gemini API HTTP 400 (INVALID_ARGUMENT: Bad request for key=[REDACTED])'
+      });
+
+      expect(capturedUrl).toContain('/models/gemini-3.8-flash:generateContent');
+      expect(capturedBody.generationConfig).toBeUndefined();
+      expect(capturedBody.systemInstruction.parts[0].text).toBe('Be concise.');
+
+      // 2. Non-JSON error body falls back cleanly with redaction.
+      const nonJsonMsg = await parseGeminiHttpError(
+        new Response(`Upstream error with ${fakeKey}`, { status: 503 }),
+        fakeKey
+      );
+      expect(nonJsonMsg).toBe('Gemini API HTTP 503 (Upstream error with [REDACTED])');
+
+      // 3. Empty error body falls back cleanly to HTTP status only.
+      const emptyMsg = await parseGeminiHttpError(new Response('', { status: 429 }), fakeKey);
+      expect(emptyMsg).toBe('Gemini API HTTP 429');
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+      if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = prevModel;
+      resetConfigCache();
     }
   });
 });

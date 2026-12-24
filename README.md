@@ -2,7 +2,7 @@
 
 A mobile-first, real-time cricket match centre built with the **MERN** stack (MongoDB/Mongoose, Express.js, React 18 + Vite, Node.js + native `ws`). Single-process deployment serving the REST API, WebSocket hub, always-live `demo` T20 simulator, background workers, and built React PWA.
 
-- **Deployed app:** `https://krikbuzz-live-karuppasamy.fly.dev` *(re-deploy latest `main` after Phases 4–8 to bring Predictions, Chat, AI, and full React UI live)*
+- **Deployed app:** `https://krikbuzz-live-karuppasamy.fly.dev` *(Fly.io trial machine stops after 5m without billing; Render Free Blueprint added in [render.yaml](render.yaml) for ₹0 hosting)*
 - **Architecture & scaling deep dive:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Security review & accepted risks:** [docs/SECURITY.md](docs/SECURITY.md)
 - **WebSocket load test results:** [docs/LOADTEST.md](docs/LOADTEST.md)
@@ -15,7 +15,7 @@ A mobile-first, real-time cricket match centre built with the **MERN** stack (Mo
 | --- | --- | --- |
 | **M1** Auth, roles (`fan`/`admin`), seeded admin, login rate limit | **Done** | `bcryptjs`, HS256 JWT, `requireAuth` + `requireRole`, Zod blocks NoSQL operator objects. |
 | **M2** Ball model, pure `computeScorecard`, atomic `seq`, simulator, `reconcileLastSeq` | **Done** | `demo` T20 loops forever with unique `cycleId` per run; `classic-1` completed match seeded. |
-| **M3** WebSocket hub (`/ws`), batched replay (`500`/batch), heartbeat, backpressure, load test | **Done** | Local loopback 50/50 passed (0 gaps/duplicates/out-of-order; calibrated p50 `2.5 ms` / p95 `7.5 ms` / max `12.5 ms`). *Not production WAN evidence — see WAN test row below.* |
+| **M3** WebSocket hub (`/ws`), batched replay (`500`/batch), heartbeat, backpressure, load test | **Done** | Production WAN 50/50 passed in both `--since latest` and `--since 0` modes (0 gaps/duplicates/out-of-order/errors). See [docs/LOADTEST.md](docs/LOADTEST.md). |
 | **M4** Predictions (lock, unique `cycleId` index, scoring) & leaderboard aggregation | **Done** | 10-way parallel duplicate race test passes; historical cycles preserved. |
 | **M5** Fan chat (`5 / 10s` rate limit, 3-stage moderation, `422`, XSS-safe) | **Done** | Fail-open after local deterministic filter on AI timeout/error (documented in `ARCHITECTURE.md`). |
 | **M6** Async AI commentary queue, multilingual (`en`/`hinglish`/`hi`/`ta`), Ask the Match | **Done** | Public `/ask` (`60/min/IP` grader-safe limit), 15+ golden tests + numerical claim validator + template fallbacks. Live Gemini API tested via mock providers in CI. **Note:** Commentary automatically falls back to deterministic templates when Gemini is unconfigured, rate-limited, or times out (3s hard timeout). |
@@ -24,7 +24,7 @@ A mobile-first, real-time cricket match centre built with the **MERN** stack (Mo
 | **Unique Features** Pressure/win-prob estimate, Reconnect Lab, Voice Ask, Language toggle | **Done** | Voice Ask uses Web Speech API (feature-detected). |
 | **Unique Feature #5** Wicket Web Push notifications (VAPID) | **Not done** | Intentionally skipped to keep focus on graded contracts and avoid VAPID setup overhead. |
 | **G1** Multi-instance Redis pub/sub hub | **Not done** | Design documented in `ARCHITECTURE.md` per scope. |
-| **Production WAN calibrated load test** | **Partial** | Prior Fly.io `--since 0` test (`2026-12-24T13:17Z`, `RTT 306 ms`) confirmed 50/50 reliability; re-run both `--since latest` and `--since 0` against Fly.io after deploying the latest replay optimizations. |
+| **Production WAN calibrated load test** | **Done** | Stage 4 (`2026-12-24`, Fly.io `sin`, `512 MB`): `--since latest` `50/50` (`250` replay balls, LIVE p95 `771 ms`, max `1,463 ms`); `--since 0` `50/50` (`16,135` replay balls, LIVE p95 `5,682 ms`, max `9,695 ms`). See [docs/LOADTEST.md](docs/LOADTEST.md). |
 | **Browser E2E / Lighthouse audit** | **Not done** | Automated tests cover Vitest + jsdom + Supertest + WS integration. |
 
 ---
@@ -77,7 +77,7 @@ npm --prefix client run dev
 | `SIMULATOR_INTERVAL_MS` | No | No | `3000` | Interval between simulated `demo` balls (ms) |
 | `SIMULATOR_AUTOSTART` | No | No | `true` | Auto-start `demo` simulator on boot (`false` disables) |
 | `GEMINI_API_KEY` | No | **Yes** | `""` | Optional Gemini API key; falls back to deterministic templates if unset |
-| `GEMINI_MODEL` | No | No | `gemini-2.0-flash` | Gemini model ID |
+| `GEMINI_MODEL` | No | No | `gemini-3.8-flash` | Gemini model ID (updated from discontinued `gemini-2.0-flash`) |
 | `LLM_TIMEOUT_COMMENTARY_MS` | No | No | `3000` | Hard timeout for commentary LLM calls |
 | `LLM_TIMEOUT_ASK_MS` | No | No | `6000` | Hard timeout for Ask & summary LLM calls |
 | `LLM_TIMEOUT_MODERATION_MS` | No | No | `3000` | Hard timeout for chat moderation LLM calls |
@@ -182,7 +182,7 @@ Invoke-RestMethod https://krikbuzz-live-karuppasamy.fly.dev/api/health
 ### Where AI Assisted During Development
 - Scaffolding MERN project layout, Mongoose schemas/indexes, Express middleware, and Docker/Fly.io configs.
 - Implementing the pure `computeScorecard(balls)` engine, `MatchSimulator`, batched WS replay handoff, `cycleId` isolation, rate-limiting/moderation pipeline, grounded Ask-the-Match validator, commentary queue, and React 18 PWA components.
-- Writing Vitest/Supertest/Testing-Library test suites (87 backend + 14 frontend = 101 total) and `scripts/loadtest.js` with RTT clock-skew calibration.
+- Writing Vitest/Supertest/Testing-Library test suites (88 backend + 14 frontend = 102 total) and `scripts/loadtest.js` with RTT clock-skew calibration.
 - Drafting documentation (`README.md`, `ARCHITECTURE.md`, GitHub Actions CI workflow).
 
 ### Verified & Owned by Me

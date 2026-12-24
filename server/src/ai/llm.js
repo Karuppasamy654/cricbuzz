@@ -7,6 +7,46 @@ import { logger } from '../logger.js';
  * can apply deterministic fallbacks.
  */
 
+/**
+ * Extracts a safe, non-sensitive error summary from a Gemini non-2xx response
+ * while redacting any accidental echo of the API key.
+ */
+export async function parseGeminiHttpError(res, apiKey = '') {
+  let detail = '';
+  try {
+    const rawText = await res.text();
+    if (rawText) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        // Non-JSON error body; keep short plain-text snippet only.
+      }
+      const errObj = parsed?.error;
+      if (errObj && typeof errObj === 'object') {
+        const apiStatus = typeof errObj.status === 'string' ? errObj.status.trim() : '';
+        const apiMsg = typeof errObj.message === 'string' ? errObj.message.trim() : '';
+        if (apiStatus && apiMsg) detail = `${apiStatus}: ${apiMsg}`;
+        else if (apiMsg) detail = apiMsg;
+        else if (apiStatus) detail = apiStatus;
+      } else {
+        detail = rawText.replace(/\s+/g, ' ').trim();
+      }
+    }
+  } catch {
+    detail = '';
+  }
+
+  if (apiKey && detail.includes(apiKey)) {
+    detail = detail.split(apiKey).join('[REDACTED]');
+  }
+  detail = detail.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]').slice(0, 240);
+
+  return detail
+    ? `Gemini API HTTP ${res.status} (${detail})`
+    : `Gemini API HTTP ${res.status}`;
+}
+
 export async function callGeminiText({
   prompt,
   systemInstruction,
@@ -22,17 +62,15 @@ export async function callGeminiText({
     throw err;
   }
 
-  const model = config.GEMINI_MODEL || 'gemini-2.0-flash';
+  const model = config.GEMINI_MODEL || 'gemini-3.8-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
+  // Omit deprecated sampling parameters (e.g. temperature) for Gemini 3.x Flash compatibility.
   const body = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: {
-      temperature: 0.2,
-      ...(jsonMode ? { responseMimeType: 'application/json' } : {})
-    }
+    ...(jsonMode ? { generationConfig: { responseMimeType: 'application/json' } } : {})
   };
 
   if (systemInstruction) {
@@ -51,8 +89,10 @@ export async function callGeminiText({
     });
 
     if (!res.ok) {
-      const err = new Error(`Gemini API HTTP ${res.status}`);
+      const message = await parseGeminiHttpError(res, apiKey);
+      const err = new Error(message);
       err.code = 'LLM_HTTP_ERROR';
+      err.status = res.status;
       throw err;
     }
 
