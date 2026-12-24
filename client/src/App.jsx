@@ -1,19 +1,33 @@
 import { useEffect, useState } from 'react';
+import { Navigate, Route, Routes } from 'react-router-dom';
+import AuthView from './components/AuthView.jsx';
+import MatchCentrePage from './pages/MatchCentrePage.jsx';
 
 export default function App() {
-  const [status, setStatus] = useState('checking');
+  // Keep theme in memory (defaulting to OS preference) per localStorage policy.
+  const [theme, setTheme] = useState(() => {
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+      return 'light';
+    }
+    return 'dark';
+  });
 
   useEffect(() => {
-    fetch('/api/health')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('HTTP ' + res.status))))
-      .then((data) => setStatus(data.status || 'ok'))
-      .catch(() => setStatus('offline'));
-  }, []);
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
 
   return (
-    <main className="app-shell">
-      <h1>Krikbuzz Live</h1>
-      <p>Phase 1 scaffold ready. API health: <strong>{status}</strong></p>
-    </main>
+    <Routes>
+      <Route path="/" element={<MatchCentrePage theme={theme} onToggleTheme={toggleTheme} />} />
+      <Route
+        path="/match/:matchId"
+        element={<MatchCentrePage theme={theme} onToggleTheme={toggleTheme} />}
+      />
+      <Route path="/login" element={<AuthView mode="login" />} />
+      <Route path="/signup" element={<AuthView mode="signup" />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
   );
 }
