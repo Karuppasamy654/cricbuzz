@@ -3,35 +3,44 @@
 ## Production WAN Results
 <!-- PROD_RESULTS_START -->
 ### Environment
-- **Label:** production WAN, run from a home connection, RTT 312 ms _(prior run before live/replay split and spread reporting — re-run updated `scripts/loadtest.js` after deploying to record fan-out spread, catch-up duration, and calibration uncertainty)_
-- **Date (UTC):** 2026-12-24T13:11:54.398Z
+- **Label:** production WAN, run from a home connection, RTT 306 ms
+- **Date (UTC):** 2026-12-24T13:17:31.605Z
 - **Target:** `wss://krikbuzz-live-karuppasamy.fly.dev/ws?matchId=demo`
 - **Clients:** 50 (15 randomly disconnected & reconnected with `since=<lastSeq>`)
 - **Duration:** 60s
-- **Clock calibration:** RTT-calibrated via `GET /api/time` (offset `-1357 ms`, min RTT `312 ms`, uncertainty `±156 ms`)
-- **Authoritative Max Seq:** 426
+- **Authoritative Max Seq:** 505
+- **Clock calibration:** RTT-calibrated via `GET /api/time` (offset `-1346 ms`, min RTT `306 ms`, uncertainty `±153 ms`)
 - **Fly machine config (`fly.toml`):** region=`sin`, size=`shared-cpu-1x`, memory=`512mb`, min_machines_running=`1`
+- **Server runtime notes:** shared-cpu-1x, 512mb, region sin
 
 ### Reliability Summary
 | Metric | Value |
 | --- | --- |
 | Clients passed (complete, gap-free, ordered, caught up) | 50 / 50 |
-| Total WebSocket messages received (all types) | 22436 |
-| Total unique ball messages received | 21300 |
+| Total WebSocket messages received (all types) | 26431 |
+| Total unique ball messages received | 25250 |
 | Total reconnects performed | 15 |
-| Balls recovered post-reconnect | 552 |
 | Missing sequences (gaps) | 0 |
 | Duplicate sequences | 0 |
 | Out-of-order deliveries | 0 |
 | Clients behind authoritative max seq | 0 |
 | Socket/parse errors | 0 |
 
-### Calibrated Live Ball Receive Latency (prior script run)
+### LIVE Ball Latency (excludes replay/recovered balls)
 | Samples | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) | Uncertainty |
 | --- | --- | --- | --- | --- | --- | --- |
-| 762 | 140 | 351.7 | 281 | 807 | 3110 | ±156 ms |
+| 1040 | 147 | 747.2 | 294 | 2428 | 11217 | ±153 ms |
 
-> **Note:** Previous uncalibrated Fly.io production test (2026-12-22T14:21Z) confirmed **50/50 reliability** (0 gaps, 0 duplicates, 0 out-of-order, 15 reconnects), but its raw `8573–9609 ms` timestamps reflected local-vs-server clock skew and are intentionally **not** reported as delivery latency.
+### Clock-Independent Fan-Out Spread (`max(receiveTs) - min(receiveTs)` per live ball)
+| Live Balls | Avg Live Clients/Ball | Min (ms) | Avg (ms) | p50 (ms) | p95 (ms) | Max (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 21 | 49.5 | 42 | 668.5 | 154 | 1745 | 7620 |
+
+### REPLAY / Reconnect Catch-Up (separate from live latency)
+| Initial Replay Balls | Reconnect Recovered Balls | Catch-Up Events | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 24200 | 10 | 10 | 871 | 1344 | 1786 | 1786 |
+
 <!-- PROD_RESULTS_END -->
 
 ---
@@ -75,7 +84,6 @@
 | Initial Replay Balls | Reconnect Recovered Balls | Catch-Up Events | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) |
 | --- | --- | --- | --- | --- | --- | --- |
 | 400 | 113 | 15 | 6 | 17 | 62 | 62 |
-
 <!-- LOCAL_RESULTS_END -->
 
 ---
