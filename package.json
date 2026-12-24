@@ -13,6 +13,7 @@
     "test": "npm --prefix server run test",
     "test:server": "npm --prefix server run test",
     "loadtest": "node scripts/loadtest.js",
+    "smoke": "node scripts/smoke.mjs",
     "db:up": "docker compose up -d mongo",
     "db:down": "docker compose down"
   }
