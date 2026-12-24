@@ -42,3 +42,40 @@ describe('Production static serving & SPA fallback', () => {
     expect(wsSubRes.text).not.toContain('<div id="root">');
   });
 });
+
+describe('CORS hardening (no credentials, strict allow-list)', () => {
+  it('allows configured Fly origin and no-Origin CLI calls without credentials, rejects unknown origins', async () => {
+    process.env.CORS_ORIGIN = 'https://krikbuzz-live-karuppasamy.fly.dev';
+    resetConfigCache();
+    const corsApp = createApp({ serveStatic: false });
+
+    const flyRes = await request(corsApp)
+      .get('/api/unknown-for-cors')
+      .set('Origin', 'https://krikbuzz-live-karuppasamy.fly.dev');
+    expect(flyRes.headers['access-control-allow-origin']).toBe(
+      'https://krikbuzz-live-karuppasamy.fly.dev'
+    );
+    expect(flyRes.headers['access-control-allow-credentials']).toBeUndefined();
+
+    const badRes = await request(corsApp)
+      .get('/api/unknown-for-cors')
+      .set('Origin', 'https://evil.example.com');
+    expect(badRes.headers['access-control-allow-origin']).toBeUndefined();
+
+    const cliRes = await request(corsApp).get('/api/unknown-for-cors');
+    expect(cliRes.status).toBe(404);
+    expect(cliRes.headers['access-control-allow-credentials']).toBeUndefined();
+  });
+
+  it('never sets Access-Control-Allow-Credentials even when CORS_ORIGIN=*', async () => {
+    process.env.CORS_ORIGIN = '*';
+    resetConfigCache();
+    const wildApp = createApp({ serveStatic: false });
+
+    const res = await request(wildApp)
+      .get('/api/unknown-for-cors')
+      .set('Origin', 'https://any.example.com');
+    expect(res.headers['access-control-allow-origin']).toBe('*');
+    expect(res.headers['access-control-allow-credentials']).toBeUndefined();
+  });
+});

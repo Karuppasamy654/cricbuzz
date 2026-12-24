@@ -113,8 +113,14 @@ export class MatchWebSocketHub {
     this._onBall = ({ matchId, ball, serverTs }) => {
       this.broadcastBall(matchId, ball, serverTs);
     };
-    this._onCommentary = ({ matchId, seq, lang, text }) => {
-      this.broadcastEvent(matchId, { type: 'commentary', seq, lang, text });
+    this._onCommentary = ({ matchId, seq, lang, text, source }) => {
+      this.broadcastEvent(matchId, {
+        type: 'commentary',
+        seq,
+        lang,
+        text,
+        ...(source ? { source } : {})
+      });
     };
     this._onLeaderboard = ({ matchId, leaderboard }) => {
       this.broadcastEvent(matchId, { type: 'leaderboard', leaderboard });
@@ -355,6 +361,8 @@ export class MatchWebSocketHub {
     if (!room || room.size === 0) return;
 
     const payload = serializeBallMessage(ball, serverTs);
+    const fanOutStartNs = process.hrtime.bigint();
+    let sentCount = 0;
 
     for (const client of Array.from(room)) {
       if (client.closed || client.ws.readyState !== WebSocket.OPEN) {
@@ -376,8 +384,12 @@ export class MatchWebSocketHub {
       if (ball.seq <= client.lastSentSeq) continue;
       if (this.#sendWithBackpressure(client, payload)) {
         client.lastSentSeq = ball.seq;
+        sentCount += 1;
       }
     }
+
+    const fanOutMs = Number(process.hrtime.bigint() - fanOutStartNs) / 1e6;
+    this.lastFanOutStats = { matchId, seq: ball.seq, sentCount, fanOutMs };
   }
 
   /**

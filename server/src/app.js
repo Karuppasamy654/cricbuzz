@@ -7,9 +7,12 @@ import helmet from 'helmet';
 import { getConfig } from './config.js';
 import { AppError } from './errors.js';
 import { logger } from './logger.js';
+import { aiRouter } from './routes/ai.js';
 import { authRouter } from './routes/auth.js';
+import { chatRouter } from './routes/chat.js';
 import { healthRouter } from './routes/health.js';
 import { matchesRouter } from './routes/matches.js';
+import { predictionsRouter } from './routes/predictions.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLIENT_DIST = path.resolve(__dirname, '../../client/dist');
@@ -20,6 +23,11 @@ export function createApp(options = {}) {
   const clientDistDir = options.clientDistDir || DEFAULT_CLIENT_DIST;
 
   app.disable('x-powered-by');
+  // Explicit hop count from TRUST_PROXY (default 0 = do not trust X-Forwarded-For on direct access;
+  // fly.toml sets TRUST_PROXY="1" for the single Fly Proxy hop).
+  if (config.TRUST_PROXY > 0) {
+    app.set('trust proxy', config.TRUST_PROXY);
+  }
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -44,14 +52,19 @@ export function createApp(options = {}) {
 
   app.use(
     cors({
-      origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-          callback(null, true);
-          return;
-        }
-        callback(null, false);
-      },
-      credentials: true
+      origin: allowedOrigins.includes('*')
+        ? '*'
+        : (origin, callback) => {
+            // Allow requests with no Origin header (CLI, health checks, load tests).
+            if (!origin || allowedOrigins.includes(origin)) {
+              callback(null, true);
+              return;
+            }
+            callback(null, false);
+          },
+      // API authenticates strictly via Authorization: Bearer tokens (no cookies),
+      // so credentials stays false to prevent credentialed cross-origin exposure.
+      credentials: false
     })
   );
 
@@ -72,8 +85,15 @@ export function createApp(options = {}) {
   });
 
   app.use('/api/health', healthRouter);
+  // Sub-millisecond server clock endpoint for RTT-calibrated load test latency measurement.
+  app.get('/api/time', (_req, res) => {
+    res.status(200).json({ serverTs: Date.now() });
+  });
   app.use('/api/auth', authRouter);
   app.use('/api/matches', matchesRouter);
+  app.use('/api/matches/:id', predictionsRouter);
+  app.use('/api/matches/:id', chatRouter);
+  app.use('/api/matches/:id', aiRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
@@ -110,6 +130,7 @@ export function createApp(options = {}) {
         }
       }
       const body = { error: err.message };
+      if (err.reason) body.reason = err.reason;
       if (err.code) body.code = err.code;
       if (err.details !== undefined) body.details = err.details;
       res.status(err.statusCode).json(body);

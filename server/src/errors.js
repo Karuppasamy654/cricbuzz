@@ -2,13 +2,14 @@ export class AppError extends Error {
   /**
    * @param {number} statusCode
    * @param {string} message
-   * @param {{ code?: string, details?: unknown, headers?: Record<string, string> }} [options]
+   * @param {{ code?: string, reason?: string, details?: unknown, headers?: Record<string, string> }} [options]
    */
   constructor(statusCode, message, options = {}) {
     super(message);
     this.name = 'AppError';
     this.statusCode = statusCode;
     this.code = options.code;
+    this.reason = options.reason;
     this.details = options.details;
     this.headers = options.headers;
   }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { matchEvents } from '../events.js';
 import { logger } from '../logger.js';
 import { Ball, Match } from '../models/index.js';
@@ -159,11 +160,15 @@ export class MatchSimulator {
   async restartCycle() {
     return this.enqueue(async () => {
       // Keeps `lastSeq` untouched so `seq` keeps strictly increasing forever!
+      // Assigns a fresh `cycleId` so predictions, overResults, and summaries are
+      // isolated per simulator run while preserving historical records.
+      const newCycleId = crypto.randomUUID();
       const updated = await Match.findOneAndUpdate(
         { _id: this.matchId },
         {
           $inc: { cycle: 1 },
           $set: {
+            cycleId: newCycleId,
             status: 'live',
             currentInnings: 1,
             target: null,
@@ -180,6 +185,7 @@ export class MatchSimulator {
       logger.info('Started new simulated match cycle', {
         matchId: this.matchId,
         cycle: updated.cycle,
+        cycleId: updated.cycleId,
         lastSeq: updated.lastSeq
       });
 
@@ -216,13 +222,15 @@ export class MatchSimulator {
       throw new Error(`Match "${this.matchId}" does not exist`);
     }
 
-    // Auto-loop: if the previous cycle finished, start a fresh cycle keeping seq rising.
+    // Auto-loop: if the previous cycle finished, start a fresh cycle with a new cycleId
+    // while keeping seq strictly increasing forever.
     if (match.status === 'completed') {
       match = await Match.findOneAndUpdate(
         { _id: this.matchId },
         {
           $inc: { cycle: 1 },
           $set: {
+            cycleId: crypto.randomUUID(),
             status: 'live',
             currentInnings: 1,
             target: null,
@@ -242,6 +250,7 @@ export class MatchSimulator {
     }
 
     const cycle = match.cycle || 1;
+    const cycleId = match.cycleId || 'legacy';
     const oversLimit = match.format || 20;
     const maxLegalBalls = oversLimit * 6;
     const innings = match.currentInnings === 2 ? 2 : 1;
@@ -259,6 +268,7 @@ export class MatchSimulator {
     // 1. Persist BEFORE broadcasting (atomic seq via $inc + guarded insert retry).
     const ball = await appendBallAtomic(this.matchId, {
       cycle,
+      cycleId,
       innings,
       over: st.over,
       ballInOver: st.ballInOver,
@@ -304,6 +314,7 @@ export class MatchSimulator {
         matchId: this.matchId,
         innings: 1,
         cycle,
+        cycleId,
         target,
         balls: allCycleBalls
       });
@@ -328,6 +339,7 @@ export class MatchSimulator {
         matchId: this.matchId,
         innings: 2,
         cycle,
+        cycleId,
         resultText,
         balls: allCycleBalls
       });

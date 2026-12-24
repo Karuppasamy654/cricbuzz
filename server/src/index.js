@@ -5,7 +5,10 @@ import { connectDb, disconnectDb } from './db/connect.js';
 import { logger } from './logger.js';
 import { ensureAllIndexes } from './models/index.js';
 import { seedAdminUser } from './services/auth.js';
+import { startCommentaryWorker } from './services/commentary.js';
 import { reconcileLastSeq, seedMatches } from './services/matches.js';
+import { startPredictionScorer } from './services/predictions.js';
+import { startSummaryWorker } from './services/summaries.js';
 import { getDemoSimulator } from './simulator/index.js';
 import { attachWebSocketHub } from './ws/hub.js';
 
@@ -17,6 +20,13 @@ async function main() {
   await seedMatches();
   await reconcileLastSeq();
 
+  const stopPredictionScorer = startPredictionScorer();
+  const commentaryWorker = startCommentaryWorker({
+    timeoutMs: config.LLM_TIMEOUT_COMMENTARY_MS
+  });
+  const stopSummaryWorker = startSummaryWorker({
+    timeoutMs: config.LLM_TIMEOUT_ASK_MS
+  });
   const simulator = getDemoSimulator(config.SIMULATOR_INTERVAL_MS);
   if (config.SIMULATOR_AUTOSTART) {
     simulator.start();
@@ -39,6 +49,9 @@ async function main() {
     shuttingDown = true;
     logger.info('Shutting down gracefully', { signal });
     simulator.stop();
+    stopPredictionScorer();
+    commentaryWorker.stop();
+    stopSummaryWorker();
     await wsHub.close().catch((wsErr) => {
       logger.error('Error closing WebSocket hub', {
         error: wsErr instanceof Error ? wsErr.message : String(wsErr)

@@ -6,6 +6,11 @@ const summarySchema = new mongoose.Schema(
       type: String,
       required: true
     },
+    cycleId: {
+      type: String,
+      required: true,
+      default: 'legacy'
+    },
     innings: {
       type: Number,
       enum: [1, 2],
@@ -38,6 +43,6 @@ const summarySchema = new mongoose.Schema(
   }
 );
 
-summarySchema.index({ matchId: 1, innings: 1 }, { unique: true });
+summarySchema.index({ matchId: 1, cycleId: 1, innings: 1 }, { unique: true });
 
 export const Summary = mongoose.models.Summary || mongoose.model('Summary', summarySchema);

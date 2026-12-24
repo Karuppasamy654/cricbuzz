@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { AppError, isDuplicateKeyError } from '../errors.js';
 import { logger } from '../logger.js';
 import { Ball, Match, OverResult } from '../models/index.js';
@@ -23,6 +24,7 @@ export function serializeBall(doc) {
     matchId: doc.matchId,
     seq: doc.seq,
     cycle: doc.cycle ?? 1,
+    cycleId: doc.cycleId ?? 'legacy',
     innings: doc.innings,
     over: doc.over,
     ballInOver: doc.ballInOver,
@@ -147,6 +149,7 @@ export async function seedMatches() {
         format: 20,
         lastSeq: 0,
         cycle: 1,
+        cycleId: crypto.randomUUID(),
         currentInnings: 1,
         target: null,
         resultText: null
@@ -199,6 +202,7 @@ async function seedCompletedClassicMatch() {
       matchId: CLASSIC_MATCH_ID,
       seq,
       cycle: 1,
+      cycleId: 'classic-1-cycle-1',
       innings: 1,
       over,
       ballInOver,
@@ -233,6 +237,7 @@ async function seedCompletedClassicMatch() {
       matchId: CLASSIC_MATCH_ID,
       seq,
       cycle: 1,
+      cycleId: 'classic-1-cycle-1',
       innings: 2,
       over,
       ballInOver,
@@ -270,6 +275,7 @@ async function seedCompletedClassicMatch() {
     format: 1,
     lastSeq: seq,
     cycle: 1,
+    cycleId: 'classic-1-cycle-1',
     currentInnings: 2,
     target: 19,
     resultText: `${CLASSIC_TEAMS.teamB} won by 10 wickets`
@@ -334,6 +340,7 @@ export async function getMatchList() {
         teams: m.teams,
         lastSeq: m.lastSeq,
         cycle: m.cycle || 1,
+        cycleId: m.cycleId || 'legacy',
         currentInnings: m.currentInnings,
         target: m.target,
         resultText: m.resultText,
@@ -363,6 +370,7 @@ export async function getMatchDetails(matchId) {
     teams: match.teams,
     lastSeq: match.lastSeq,
     cycle: match.cycle || 1,
+    cycleId: match.cycleId || 'legacy',
     currentInnings: match.currentInnings,
     target: match.target,
     resultText: match.resultText,

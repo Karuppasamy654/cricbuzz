@@ -16,6 +16,10 @@ const ballSchema = new mongoose.Schema(
       default: 1,
       min: 1
     },
+    cycleId: {
+      type: String,
+      default: 'legacy'
+    },
     innings: {
       type: Number,
       enum: [1, 2],

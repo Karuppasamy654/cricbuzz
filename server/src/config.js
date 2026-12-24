@@ -11,6 +11,9 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
+  // Explicit trusted reverse-proxy hop count (0 = direct access, ignore X-Forwarded-For;
+  // 1 = single trusted proxy such as Fly.io).
+  TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0),
   MONGODB_URI: z.string().min(1, 'MONGODB_URI is required'),
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
   JWT_EXPIRES_IN: z.string().default('24h'),

@@ -11,6 +11,11 @@ const overResultSchema = new mongoose.Schema(
       default: 1,
       min: 1
     },
+    cycleId: {
+      type: String,
+      required: true,
+      default: 'legacy'
+    },
     innings: {
       type: Number,
       enum: [1, 2],
@@ -42,8 +47,8 @@ const overResultSchema = new mongoose.Schema(
   }
 );
 
-// Insert-first guard: duplicate key (E11000) prevents double-scoring an over.
-overResultSchema.index({ matchId: 1, innings: 1, over: 1 }, { unique: true });
+// Insert-first guard: duplicate key (E11000) prevents double-scoring an over within a cycle.
+overResultSchema.index({ matchId: 1, cycleId: 1, innings: 1, over: 1 }, { unique: true });
 
 export const OverResult =
   mongoose.models.OverResult || mongoose.model('OverResult', overResultSchema);

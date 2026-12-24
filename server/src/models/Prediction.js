@@ -11,6 +11,11 @@ const predictionSchema = new mongoose.Schema(
       type: String,
       required: true
     },
+    cycleId: {
+      type: String,
+      required: true,
+      default: 'legacy'
+    },
     innings: {
       type: Number,
       enum: [1, 2],
@@ -45,9 +50,9 @@ const predictionSchema = new mongoose.Schema(
   }
 );
 
-// Enforces one prediction per user per match over atomically at DB level (E11000 -> 409).
-predictionSchema.index({ userId: 1, matchId: 1, innings: 1, over: 1 }, { unique: true });
-predictionSchema.index({ matchId: 1, innings: 1, over: 1 });
+// Enforces one prediction per user per match cycle over atomically at DB level (E11000 -> 409).
+predictionSchema.index({ userId: 1, matchId: 1, cycleId: 1, innings: 1, over: 1 }, { unique: true });
+predictionSchema.index({ matchId: 1, cycleId: 1, innings: 1, over: 1 });
 
 export const Prediction =
   mongoose.models.Prediction || mongoose.model('Prediction', predictionSchema);

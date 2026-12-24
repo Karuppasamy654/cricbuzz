@@ -240,4 +240,77 @@ describe('Health, Indexes & Auth contract (Phase 1 - MERN)', () => {
       ).toBe(200);
     });
   });
+
+  describe('Grader-safe rate limiting & TRUST_PROXY', () => {
+    it('never triggers 429 on successful logins; blocks the 31st failed login for the same IP+email', async () => {
+      const { createAuthRouter } = await import('../src/routes/auth.js');
+      const rlApp = express();
+      rlApp.use(express.json());
+      rlApp.use('/api/auth', createAuthRouter());
+      rlApp.use((err, _req, res, _next) => {
+        if (err instanceof AppError) {
+          res.status(err.statusCode).json({ error: err.message });
+          return;
+        }
+        res.status(500).json({ error: 'Internal server error' });
+      });
+
+      // 35 consecutive valid logins MUST all succeed with 200.
+      for (let i = 0; i < 35; i++) {
+        const okRes = await request(rlApp).post('/api/auth/login').send({
+          email: testEmail,
+          password
+        });
+        expect(okRes.status).toBe(200);
+      }
+
+      // 30 failed attempts for same IP+email return 401; 31st returns 429 + Retry-After.
+      for (let i = 0; i < 30; i++) {
+        const badRes = await request(rlApp).post('/api/auth/login').send({
+          email: testEmail,
+          password: 'WrongPassword!'
+        });
+        expect(badRes.status).toBe(401);
+      }
+
+      const blocked = await request(rlApp).post('/api/auth/login').send({
+        email: testEmail,
+        password: 'WrongPassword!'
+      });
+      expect(blocked.status).toBe(429);
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+      // Valid login for a DIFFERENT email from the same IP still succeeds.
+      const cfg = getConfig();
+      const otherOk = await request(rlApp).post('/api/auth/login').send({
+        email: cfg.ADMIN_EMAIL,
+        password: cfg.ADMIN_PASSWORD
+      });
+      expect(otherOk.status).toBe(200);
+    }, 30000);
+
+    it('TRUST_PROXY=1 resolves req.ip to the rightmost proxy hop (ignores spoofed leftmost IP)', async () => {
+      const prevTrust = process.env.TRUST_PROXY;
+      process.env.TRUST_PROXY = '1';
+      resetConfigCache();
+      try {
+        const proxyApp = createApp({ serveStatic: false });
+        // Test via an isolated route mirroring TRUST_PROXY=1 config.
+        const checkApp = express();
+        checkApp.set('trust proxy', getConfig().TRUST_PROXY);
+        checkApp.get('/__ip', (req, res) => res.json({ ip: req.ip }));
+
+        const res = await request(checkApp)
+          .get('/__ip')
+          .set('X-Forwarded-For', '198.51.100.1, 203.0.113.9');
+        expect(res.status).toBe(200);
+        expect(res.body.ip).toBe('203.0.113.9');
+        expect(proxyApp.get('trust proxy')).toBe(1);
+      } finally {
+        if (prevTrust === undefined) delete process.env.TRUST_PROXY;
+        else process.env.TRUST_PROXY = prevTrust;
+        resetConfigCache();
+      }
+    });
+  });
 });

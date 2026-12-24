@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 
 const matchSchema = new mongoose.Schema(
@@ -39,6 +40,13 @@ const matchSchema = new mongoose.Schema(
       type: Number,
       default: 1,
       min: 1
+    },
+    // Unique identifier per simulator run so predictions, overResults, and summaries
+    // stay isolated per cycle while preserving historical records.
+    cycleId: {
+      type: String,
+      required: true,
+      default: () => crypto.randomUUID()
     },
     currentInnings: {
       type: Number,
