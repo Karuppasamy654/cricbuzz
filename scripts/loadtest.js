@@ -2,15 +2,21 @@
  * 50-client WebSocket load & reconnect correctness test for Krikbuzz Live.
  *
  * Usage:
- *   node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15
+ *   node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15 --since latest
+ *   node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15 --since 0
  *   node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15
  *
  * Key reporting guarantees:
- * 1. LIVE ball latency is strictly separated from REPLAY (recovered) balls.
- * 2. Clock-independent fan-out spread per live ball: max(receiveTs) - min(receiveTs)
+ * 1. `--since latest|0` (default `latest`):
+ *    - `latest`: each client reads the latest seq via REST first, then connects
+ *      with `since = Math.max(0, latest - 5)` to avoid connect-time replay storms.
+ *    - `0`: each client connects with `since = 0` to replay all retained balls.
+ *    - Reconnecting clients always send their own `since=<lastSeq>`.
+ * 2. LIVE ball latency is strictly separated from REPLAY (recovered) balls.
+ * 3. Clock-independent fan-out spread per live ball: max(receiveTs) - min(receiveTs)
  *    across live clients on the same load-generator clock (zero clock-skew error).
- * 3. Calibration uncertainty (+- minRTT / 2) is printed beside calibrated latency.
- * 4. Production WAN results and Local Loopback results are kept in separate sections
+ * 4. Calibration uncertainty (+- minRTT / 2) is printed beside calibrated latency.
+ * 5. Both modes and Production WAN vs Local Loopback are kept in separate sections
  *    of `docs/LOADTEST.md`.
  */
 import fs from 'node:fs/promises';
@@ -30,6 +36,7 @@ function parseArgs(argv) {
     clients: 50,
     durationSec: 12,
     disconnectCount: 15,
+    sinceMode: 'latest',
     output: path.join(repoRoot, 'docs/LOADTEST.md'),
     label: '',
     serverNotes: ''
@@ -42,6 +49,13 @@ function parseArgs(argv) {
     else if (key === '--clients' && next) { args.clients = Number(next); i++; }
     else if (key === '--duration' && next) { args.durationSec = Number(next); i++; }
     else if (key === '--disconnects' && next) { args.disconnectCount = Number(next); i++; }
+    else if (key === '--since' && next !== undefined) {
+      if (next !== 'latest' && next !== '0') {
+        throw new Error(`Invalid --since value "${next}". Use "latest" or "0".`);
+      }
+      args.sinceMode = next;
+      i++;
+    }
     else if (key === '--output' && next) { args.output = path.resolve(next); i++; }
     else if (key === '--label' && next) { args.label = next; i++; }
     else if (key === '--server-notes' && next) { args.serverNotes = next; i++; }
@@ -194,6 +208,7 @@ async function run() {
     totalMessages: 0,
     duplicates: 0,
     outOfOrder: 0,
+    initialSince: 0,
     lastSeq: 0,
     reconnects: 0,
     recoveredBalls: 0,
@@ -205,8 +220,32 @@ async function run() {
     active: true
   }));
 
-  function connectClient(client, isReconnect = false) {
+  async function fetchClientInitialSince() {
+    if (opts.sinceMode === '0') {
+      return { since: 0, latestSeq: initialMaxSeq };
+    }
+    const res = await fetch(`${httpBase}/api/matches/${encodeURIComponent(opts.matchId)}`, {
+      cache: 'no-store'
+    });
+    if (!res.ok) {
+      throw new Error(`REST latest-seq fetch failed: HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const latestSeq = Number(data?.match?.lastSeq ?? 0);
+    return {
+      since: Math.max(0, latestSeq - 5),
+      latestSeq
+    };
+  }
+
+  function connectClient(client, isReconnect = false, initialTarget = null) {
     return new Promise((resolve) => {
+      if (!isReconnect && initialTarget) {
+        client.initialSince = initialTarget.since;
+        client.lastSeq = initialTarget.since;
+        client.replayCeiling = initialTarget.latestSeq;
+        client.inReconnectReplay = false;
+      }
       const since = client.lastSeq;
       const ws = new WebSocket(toWsEndpoint(opts.url, opts.matchId, since));
       client.ws = ws;
@@ -219,7 +258,7 @@ async function run() {
         // Any ball up to the highest seq already seen by peer clients is REPLAY (recovered).
         client.replayCeiling = globalMaxSeqSeen;
         client.inReconnectReplay = true;
-      } else {
+      } else if (!initialTarget) {
         client.replayCeiling = initialMaxSeq;
         client.inReconnectReplay = false;
       }
@@ -313,8 +352,18 @@ async function run() {
     });
   }
 
-  console.log(`Connecting ${opts.clients} WebSocket clients to ${opts.url} (matchId=${opts.matchId})...`);
-  await Promise.all(clients.map((c) => connectClient(c, false)));
+  console.log(
+    `Connecting ${opts.clients} WebSocket clients to ${opts.url} (matchId=${opts.matchId}, since=${opts.sinceMode})...`
+  );
+  await Promise.all(
+    clients.map(async (c) => {
+      const initialTarget = await fetchClientInitialSince();
+      if (initialTarget.latestSeq > globalMaxSeqSeen) {
+        globalMaxSeqSeen = initialTarget.latestSeq;
+      }
+      return connectClient(c, false, initialTarget);
+    })
+  );
 
   const shuffled = [...clients].sort(() => Math.random() - 0.5);
   const toChurn = shuffled.slice(0, Math.min(opts.disconnectCount, opts.clients));
@@ -354,6 +403,8 @@ async function run() {
 
   const finalRes = await fetch(`${httpBase}/api/matches/${encodeURIComponent(opts.matchId)}/balls?since=0`);
   const finalData = await finalRes.json();
+  const authoritativeMinSeq =
+    finalData.balls.length > 0 ? finalData.balls[0].seq : 1;
   const authoritativeMaxSeq =
     finalData.balls.length > 0 ? finalData.balls[finalData.balls.length - 1].seq : 0;
 
@@ -385,10 +436,19 @@ async function run() {
     totalRecovered += c.recoveredBalls;
 
     let gaps = 0;
-    for (let i = 0; i < c.seqs.length; i++) {
-      if (c.seqs[i] !== i + 1) {
-        gaps += 1;
-        break;
+    if (authoritativeMaxSeq > 0) {
+      const expectedStart = Math.max(authoritativeMinSeq, c.initialSince + 1);
+      if (expectedStart <= authoritativeMaxSeq) {
+        if (c.seqs.length === 0 || c.seqs[0] > expectedStart) {
+          gaps += 1;
+        } else {
+          for (let i = 1; i < c.seqs.length; i++) {
+            if (c.seqs[i] !== c.seqs[i - 1] + 1) {
+              gaps += 1;
+              break;
+            }
+          }
+        }
       }
     }
     const behind = c.lastSeq < authoritativeMaxSeq;
@@ -429,10 +489,11 @@ async function run() {
   const vmInfo = await readFlyVmInfo();
 
   console.log('\n=== Krikbuzz Live WebSocket Load Test Summary ===');
-  console.log(`Environment: ${envLabel}`);
+  console.log(`Environment: ${envLabel} | Initial mode: --since ${opts.sinceMode}`);
   console.log(`Clock calibration uncertainty: ${uncertaintyText}`);
   console.table([
     {
+      Mode: opts.sinceMode,
       Clients: `${summaryClients(clientsPassed, opts.clients)}`,
       TotalMsgs: totalMessagesReceived,
       BallMsgs: totalBallMessages,
@@ -477,6 +538,7 @@ async function run() {
 
   const sectionBody = `### Environment
 - **Label:** ${envLabel}
+- **Initial \`since\` mode:** \`--since ${opts.sinceMode}\` (${opts.sinceMode === 'latest' ? 'each client fetched latest seq via REST and connected with `since = max(0, latest - 5)`' : 'each client connected with `since = 0` to replay all retained balls'}; reconnects always use \`since=<lastSeq>\`)
 - **Date (UTC):** ${startedAt}
 - **Target:** \`${opts.url}/ws?matchId=${opts.matchId}\`
 - **Clients:** ${opts.clients} (${toChurn.length} randomly disconnected & reconnected with \`since=<lastSeq>\`)
@@ -514,44 +576,69 @@ async function run() {
 | ${initialReplayBalls} | ${totalRecovered} | ${catchUpStats.count} | ${catchUpStats.min} | ${catchUpStats.p50} | ${catchUpStats.p95} | ${catchUpStats.max} |
 ${errors.length > 0 ? `\n### Errors\n${errors.slice(0, 20).map((e) => `- ${e}`).join('\n')}\n` : ''}`;
 
-  const PROD_START = '<!-- PROD_RESULTS_START -->';
-  const PROD_END = '<!-- PROD_RESULTS_END -->';
-  const LOCAL_START = '<!-- LOCAL_RESULTS_START -->';
-  const LOCAL_END = '<!-- LOCAL_RESULTS_END -->';
+  const MARKERS = {
+    prodLatest: ['<!-- PROD_LATEST_START -->', '<!-- PROD_LATEST_END -->'],
+    prodZero: ['<!-- PROD_ZERO_START -->', '<!-- PROD_ZERO_END -->'],
+    localLatest: ['<!-- LOCAL_LATEST_START -->', '<!-- LOCAL_LATEST_END -->'],
+    localZero: ['<!-- LOCAL_ZERO_START -->', '<!-- LOCAL_ZERO_END -->']
+  };
 
-  let prodSection = await readExistingSection(opts.output, PROD_START, PROD_END);
-  let localSection = await readExistingSection(opts.output, LOCAL_START, LOCAL_END);
+  let prodLatest = await readExistingSection(opts.output, ...MARKERS.prodLatest);
+  let prodZero = await readExistingSection(opts.output, ...MARKERS.prodZero);
+  let localLatest = await readExistingSection(opts.output, ...MARKERS.localLatest);
+  let localZero = await readExistingSection(opts.output, ...MARKERS.localZero);
+
+  // Migrate legacy single-section production marker if present.
+  if (!prodZero) {
+    prodZero = await readExistingSection(opts.output, '<!-- PROD_RESULTS_START -->', '<!-- PROD_RESULTS_END -->');
+  }
 
   if (loopback) {
-    localSection = sectionBody;
+    if (opts.sinceMode === 'latest') localLatest = sectionBody;
+    else localZero = sectionBody;
   } else {
-    prodSection = sectionBody;
+    if (opts.sinceMode === 'latest') prodLatest = sectionBody;
+    else prodZero = sectionBody;
   }
 
   const md = `# WebSocket Load Test Results
 
-## Production WAN Results
-${PROD_START}
-${prodSection || '_Pending production WAN run against `wss://krikbuzz-live-karuppasamy.fly.dev` after deploying latest `main`._'}
-${PROD_END}
+## Production WAN Results — \`--since latest\` (default)
+${MARKERS.prodLatest[0]}
+${prodLatest || '_Pending production WAN run with `--since latest` against `wss://krikbuzz-live-karuppasamy.fly.dev` after deploying latest `main`._'}
+${MARKERS.prodLatest[1]}
+
+## Production WAN Results — \`--since 0\` (full retained replay)
+${MARKERS.prodZero[0]}
+${prodZero || '_Pending production WAN run with `--since 0` against `wss://krikbuzz-live-karuppasamy.fly.dev` after deploying latest `main`._'}
+${MARKERS.prodZero[1]}
 
 ---
 
-## Local Loopback Results (NOT Production WAN Evidence)
-${LOCAL_START}
-${localSection || '_No local loopback run recorded yet._'}
-${LOCAL_END}
+## Local Loopback Results — \`--since latest\` (NOT Production WAN Evidence)
+${MARKERS.localLatest[0]}
+${localLatest || '_No local loopback `--since latest` run recorded yet._'}
+${MARKERS.localLatest[1]}
+
+## Local Loopback Results — \`--since 0\` (NOT Production WAN Evidence)
+${MARKERS.localZero[0]}
+${localZero || '_No local loopback `--since 0` run recorded yet._'}
+${MARKERS.localZero[1]}
 
 ---
 
 ## How to Reproduce
 
 \`\`\`powershell
-# Production WAN (real 3000ms interval, 50 clients, 60s, 15 disconnects):
-node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15
+# Production WAN — default (--since latest: connects with since=latest-5):
+node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15 --since latest
 
-# Local loopback:
-node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15
+# Production WAN — full retained replay (--since 0):
+node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15 --since 0
+
+# Local loopback (both modes):
+node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15 --since latest
+node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15 --since 0
 \`\`\`
 `;
 

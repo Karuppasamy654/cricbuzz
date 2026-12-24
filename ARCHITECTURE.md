@@ -86,24 +86,27 @@ No multi-document transactions or change streams are used so the app runs cleanl
 
 1. `appendBallAtomic()` calls `Match.findOneAndUpdate({ _id: matchId }, { $inc: { lastSeq: 1 } }, { new: true })`.
 2. It inserts the ball using that `seq`, retrying up to 3 times with the **same `seq`** on transient failure. If a retry hits `E11000` because a prior attempt actually committed, it reads and returns the committed document.
-3. On server startup (`index.js`), `reconcileLastSeq()` aggregates `max(seq)` per match from `balls` (`0` if empty) and resets `matches.lastSeq` if a previous crash occurred between `$inc` and insert.
-4. **Demo cycle rollover & retention:** Starting a new `demo` cycle (auto-loop or admin `restart`) increments `cycle`, generates a fresh UUID `cycleId`, and **leaves `lastSeq` untouched**. `predictions`, `overResults`, and `summaries` stay isolated per `cycleId` with full history preserved. `pruneOldCycles()` keeps the most recent **20 cycles** of `balls` and `overResults`.
+3. On server startup (`index.js`), `reconcileLastSeq()` aggregates `max(seq)` per match from `balls` (`0` if empty) and resets `matches.lastSeq` if a previous crash occurred between `$inc` and insert, then runs `pruneOldCycles()` on `demo`.
+4. **Demo cycle rollover & retention:** Starting a new `demo` cycle (auto-loop or admin `restart`) increments `cycle`, generates a fresh UUID `cycleId`, and **leaves `lastSeq` untouched**. `predictions`, `overResults`, and `summaries` stay isolated per `cycleId` with full history preserved. `pruneOldCycles()` keeps the **current cycle plus the 2 previous ones (3 cycles total, ~800 retained balls)** of `balls` and `overResults`, and prunes legacy-cycle rows (`cycleId: 'legacy'` or missing/null) **only when `activeCycleId` is a non-empty, non-legacy cycle ID** (preventing accidental deletion on upgrading DBs whose `demo` document lacks `cycleId`).
 
 ---
 
 ## 4. WebSocket Replay & Reconnect Handoff (`/ws?matchId=<id>&since=<seq>`)
 
-1. Parse `matchId` (close `4000` if missing) and `since` (non-integers/negatives normalized to `0`).
-2. **Register immediately in `mode: "buffering"`** with `buffer: []` and `lastSentSeq: since` *before* any async DB read, so zero live deliveries emitted during validation or replay can be missed.
-3. Verify the match exists in MongoDB (remove and close `4004` if unknown).
-4. **Batched cursor replay:** query `{ matchId, seq: { $gt: cursor } }` sorted ascending with `.limit(500).lean()`.
-   - Send each ball with `seq > lastSentSeq` (`{ type: "ball", ...ball, seq, serverTs }`), advancing `lastSentSeq` and `cursor`.
-   - Enforce backpressure (`ws.bufferedAmount > 1 MiB` → close `4008` and terminate).
-   - Yield between full batches (`setImmediate`) so live broadcasts and 20s heartbeats are never starved.
-5. **Drain buffer:** flush live messages queued during replay, skipping any ball whose `seq <= lastSentSeq` (eliminating overlap duplicates). Non-ball messages (`commentary`, `leaderboard`, `chat`, `summary`) pass through in order.
-6. Switch `mode` to `"live"`.
-7. **Heartbeat:** every 20s, sockets that did not respond to the previous `ping` with `pong` are terminated and removed.
-8. **REST cap:** `GET /api/matches/:id/balls?since=<seq>` returns at most **5,000** balls per call ordered ascending (optional `?limit=1..5000`); clients page forward using the last returned `seq`.
+- **`since` omitted = live only:** If a client connects to `/ws?matchId=demo` with no `since` query parameter, the hub skips DB history replay completely and streams only live balls/events emitted after connection (still buffering during the `matchExists` check so no live ball is lost).
+- **Explicit `since=<n>` (including `0`):** Replays all `seq > n` ascending using the handoff algorithm below:
+  1. Parse `matchId` (close `4000` if missing) and `since` (non-integers/negatives normalized to `0`).
+  2. **Register immediately in `mode: "buffering"`** with `buffer: []` and `lastSentSeq: since` *before* any async DB read, so zero live deliveries emitted during validation or replay can be missed.
+  3. Verify the match exists in MongoDB (remove and close `4004` if unknown).
+  4. **Batched cursor replay:** query `{ matchId, seq: { $gt: cursor } }` sorted ascending with `.limit(500).lean()`.
+     - Send each ball with `seq > lastSentSeq` (`{ type: "ball", ...ball, seq, serverTs }`), advancing `lastSentSeq` and `cursor`.
+     - **Replay backpressure (drain-wait):** When `ws.bufferedAmount >= 256 KiB`, replay **pauses and waits for socket `drain`** instead of terminating healthy `since=0` clients, bounded by a **single overall 30s replay deadline** shared across the entire replay and buffer flush (closing stalled clients with `4008` so trickling sockets cannot hold resources indefinitely). Live broadcasts keep synchronous termination above `1 MiB` so a frozen live fan cannot stall the shared event loop.
+     - Yield between full batches (`setImmediate`) so live broadcasts and 20s heartbeats are never starved.
+  5. **Drain buffer:** loop while `client.buffer.length > 0` (handling any live events arriving during async drain), skipping any ball whose `seq <= lastSentSeq` (eliminating overlap duplicates). Non-ball messages (`commentary`, `leaderboard`, `chat`, `summary`) pass through in order.
+  6. Switch `mode` to `"live"`.
+- **Slimmed ball payload (REST & WS):** `serializeBall()` omits nullable fields (`nonStriker`, `extraType`, `wicketKind`, `dismissed`) when `null`/absent and omits `commentary` when all languages are `null` (otherwise keeps only non-null languages). All required contract fields plus `runs` and `isWicket` aliases are always included when carrying values; clients treat missing fields as `null`.
+- **Heartbeat:** every 20s, sockets that did not respond to the previous `ping` with `pong` are terminated and removed.
+- **REST cap:** `GET /api/matches/:id/balls?since=<seq>` returns at most **5,000** balls per call ordered ascending (optional `?limit=1..5000`); clients page forward using the last returned `seq`.
 
 **Client side (`useMatchSocket`):** keeps a single active socket per `matchId`, tracks `lastSeq`, de-dupes by `seq`, and reconnects with exponential backoff (`500ms` base, `15s` cap) + random jitter (`0–400ms`).
 

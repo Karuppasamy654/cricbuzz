@@ -3,10 +3,16 @@ import { createApp } from './app.js';
 import { getConfig } from './config.js';
 import { connectDb, disconnectDb } from './db/connect.js';
 import { logger } from './logger.js';
-import { ensureAllIndexes } from './models/index.js';
+import { ensureAllIndexes, Match } from './models/index.js';
 import { seedAdminUser } from './services/auth.js';
 import { startCommentaryWorker } from './services/commentary.js';
-import { reconcileLastSeq, seedMatches } from './services/matches.js';
+import {
+  DEMO_MATCH_ID,
+  DEMO_RETENTION_CYCLES,
+  pruneOldCycles,
+  reconcileLastSeq,
+  seedMatches
+} from './services/matches.js';
 import { startPredictionScorer } from './services/predictions.js';
 import { startSummaryWorker } from './services/summaries.js';
 import { getDemoSimulator } from './simulator/index.js';
@@ -19,6 +25,12 @@ async function main() {
   await seedAdminUser();
   await seedMatches();
   await reconcileLastSeq();
+  const demoMatch = await Match.findById(DEMO_MATCH_ID).select('cycle cycleId').lean();
+  if (demoMatch) {
+    await pruneOldCycles(DEMO_MATCH_ID, demoMatch.cycle || 1, DEMO_RETENTION_CYCLES, {
+      activeCycleId: demoMatch.cycleId || null
+    });
+  }
 
   const stopPredictionScorer = startPredictionScorer();
   const commentaryWorker = startCommentaryWorker({

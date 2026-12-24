@@ -189,8 +189,10 @@ export class MatchSimulator {
         lastSeq: updated.lastSeq
       });
 
-      // Retain only the most recent 20 cycles; never modifies lastSeq.
-      await pruneOldCycles(this.matchId, updated.cycle).catch((err) => {
+      // Retain current cycle + 2 previous cycles (and prune legacy rows); never modifies lastSeq.
+      await pruneOldCycles(this.matchId, updated.cycle, undefined, {
+        activeCycleId: updated.cycleId
+      }).catch((err) => {
         logger.warn('Failed to prune old cycles after restart', {
           matchId: this.matchId,
           error: err instanceof Error ? err.message : String(err)
@@ -240,8 +242,10 @@ export class MatchSimulator {
         { new: true }
       ).lean();
 
-      // Retain only the most recent 20 cycles; never modifies lastSeq.
-      await pruneOldCycles(this.matchId, match.cycle).catch((err) => {
+      // Retain current cycle + 2 previous cycles (and prune legacy rows); never modifies lastSeq.
+      await pruneOldCycles(this.matchId, match.cycle, undefined, {
+        activeCycleId: match.cycleId
+      }).catch((err) => {
         logger.warn('Failed to prune old cycles on auto-loop', {
           matchId: this.matchId,
           error: err instanceof Error ? err.message : String(err)

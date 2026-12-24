@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeReconnectDelay, useMatchSocket } from '../src/hooks/useMatchSocket.js';
-import { getBallChip } from '../src/utils/ballFormat.js';
+import { formatBallDescription, getBallChip } from '../src/utils/ballFormat.js';
 import { estimateWinProbability } from '../src/utils/winProb.js';
 
 class FakeWebSocket {
@@ -46,6 +46,15 @@ describe('Frontend utilities (unit)', () => {
     expect(getBallChip({ runsBat: 6, runs: 6 })).toEqual({ label: '6', kind: 'six' });
     expect(getBallChip({ runsBat: 4, runs: 4 })).toEqual({ label: '4', kind: 'four' });
     expect(getBallChip({ runsBat: 0, runs: 0 })).toEqual({ label: '0', kind: 'dot' });
+  });
+
+  it('treats omitted nullable fields in slimmed ball payloads as null', () => {
+    const slimBall = { runsBat: 1, extras: 0, runs: 1, wicket: false, isWicket: false };
+    expect(getBallChip(slimBall)).toEqual({ label: '1', kind: 'run' });
+    expect(formatBallDescription(slimBall)).toBe('1 run');
+    expect(formatBallDescription({ runsBat: 0, extras: 0, runs: 0, wicket: true, isWicket: true })).toBe(
+      'Wicket (out)'
+    );
   });
 
   it('computes transparent win probability / pressure estimate in innings 1 and chase', () => {

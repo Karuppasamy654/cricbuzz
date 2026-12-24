@@ -11,10 +11,12 @@ import {
   appendBallAtomic,
   CLASSIC_MATCH_ID,
   DEMO_MATCH_ID,
+  DEMO_RETENTION_CYCLES,
   MAX_BALLS_LIMIT,
   pruneOldCycles,
   reconcileLastSeq,
-  seedMatches
+  seedMatches,
+  serializeBall
 } from '../src/services/matches.js';
 import { MatchSimulator } from '../src/simulator/index.js';
 
@@ -177,7 +179,7 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
       expect(afterRestart.body.balls[0].seq).toBe(8);
       expect(afterRestart.body.balls[0].cycle).toBe(2);
 
-      // GET /balls?since=0 still returns all 8 balls gap-free in order with aliases!
+      // GET /balls?since=0 still returns all 8 balls gap-free in order with aliases & slim nulls!
       const allBalls = await request(app).get('/api/matches/demo/balls');
       expect(allBalls.body.balls.map((b) => b.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       for (const b of allBalls.body.balls) {
@@ -192,9 +194,12 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
         expect(b).toHaveProperty('bowler');
         expect(b).toHaveProperty('runsBat');
         expect(b).toHaveProperty('extras');
-        expect(b).toHaveProperty('extraType');
         expect(b).toHaveProperty('wicket');
-        expect(b).toHaveProperty('wicketKind');
+        // Nullable fields must be omitted when null/empty.
+        if (b.extraType !== undefined) expect(b.extraType).not.toBeNull();
+        if (b.wicketKind !== undefined) expect(b.wicketKind).not.toBeNull();
+        if (b.dismissed !== undefined) expect(b.dismissed).not.toBeNull();
+        if (b.commentary !== undefined) expect(Object.keys(b.commentary).length).toBeGreaterThan(0);
       }
     } finally {
       matchEvents.off('ball', onBall);
@@ -306,7 +311,70 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
     expect(nextBall.seq).toBe(actualMax + 1);
   });
 
-  it('pruneOldCycles keeps only the most recent 20 cycles without touching lastSeq', async () => {
+  it('serializeBall omits null fields and all-null commentary while preserving values and aliases', () => {
+    const slim = serializeBall({
+      _id: 'abc',
+      matchId: 'demo',
+      seq: 1,
+      cycle: 1,
+      cycleId: 'uuid-1',
+      innings: 1,
+      over: 0,
+      ballInOver: 1,
+      legal: true,
+      batter: 'Aarav',
+      nonStriker: null,
+      bowler: 'Sandeep',
+      runsBat: 1,
+      extras: 0,
+      extraType: null,
+      wicket: false,
+      wicketKind: null,
+      dismissed: null,
+      commentary: { en: null, hinglish: null, hi: null, ta: null },
+      createdAt: new Date('2026-01-01T00:00:00.000Z')
+    });
+    expect(slim.runs).toBe(1);
+    expect(slim.isWicket).toBe(false);
+    expect('extraType' in slim).toBe(false);
+    expect('wicketKind' in slim).toBe(false);
+    expect('dismissed' in slim).toBe(false);
+    expect('nonStriker' in slim).toBe(false);
+    expect('commentary' in slim).toBe(false);
+
+    const rich = serializeBall({
+      _id: 'def',
+      matchId: 'demo',
+      seq: 2,
+      cycle: 1,
+      cycleId: 'uuid-1',
+      innings: 1,
+      over: 0,
+      ballInOver: 2,
+      legal: false,
+      batter: 'Aarav',
+      nonStriker: 'Rohan',
+      bowler: 'Sandeep',
+      runsBat: 0,
+      extras: 1,
+      extraType: 'wide',
+      wicket: true,
+      wicketKind: 'stumped',
+      dismissed: 'Aarav',
+      commentary: { en: 'Stumped off a wide!', hinglish: null, hi: null, ta: null },
+      createdAt: new Date('2026-01-01T00:00:03.000Z')
+    });
+    expect(rich.extraType).toBe('wide');
+    expect(rich.wicketKind).toBe('stumped');
+    expect(rich.dismissed).toBe('Aarav');
+    expect(rich.nonStriker).toBe('Rohan');
+    expect(rich.commentary).toEqual({ en: 'Stumped off a wide!' });
+    expect(rich.runs).toBe(1);
+    expect(rich.isWicket).toBe(true);
+  });
+
+  it('pruneOldCycles keeps current + 2 previous cycles (3 total) and prunes legacy rows without touching lastSeq', async () => {
+    expect(DEMO_RETENTION_CYCLES).toBe(3);
     const retentionMatchId = 'retention-test';
     await Match.create({
       _id: retentionMatchId,
@@ -321,18 +389,20 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
       },
       status: 'live',
       format: 20,
-      lastSeq: 25,
-      cycle: 25,
+      lastSeq: 7,
+      cycle: 6,
+      cycleId: 'cycle-6',
       currentInnings: 1
     });
 
     const ballDocs = [];
     const overDocs = [];
-    for (let cycle = 1; cycle <= 25; cycle++) {
+    for (let cycle = 1; cycle <= 6; cycle++) {
       ballDocs.push({
         matchId: retentionMatchId,
         seq: cycle,
         cycle,
+        cycleId: `cycle-${cycle}`,
         innings: 1,
         over: 0,
         ballInOver: 1,
@@ -347,30 +417,61 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
       overDocs.push({
         matchId: retentionMatchId,
         cycle,
+        cycleId: `cycle-${cycle}`,
         innings: 1,
         over: cycle - 1,
         runs: 6,
         bucket: '6-10'
       });
     }
+    // Add a legacy-cycle row inside the kept cycle window to prove legacy rows are pruned.
+    ballDocs.push({
+      matchId: retentionMatchId,
+      seq: 7,
+      cycle: 5,
+      cycleId: 'legacy',
+      innings: 1,
+      over: 0,
+      ballInOver: 2,
+      legal: true,
+      batter: 'Aarav',
+      bowler: 'Sandeep',
+      runsBat: 0,
+      extras: 0,
+      extraType: null,
+      wicket: false
+    });
+    overDocs.push({
+      matchId: retentionMatchId,
+      cycle: 5,
+      cycleId: 'legacy',
+      innings: 1,
+      over: 10,
+      runs: 4,
+      bucket: '0-5'
+    });
     await Ball.insertMany(ballDocs);
     await OverResult.insertMany(overDocs);
 
-    const pruned = await pruneOldCycles(retentionMatchId, 25, 20);
-    expect(pruned).toEqual({ deletedBalls: 5, deletedOverResults: 5, minCycleToKeep: 6 });
+    const pruned = await pruneOldCycles(retentionMatchId, 6, DEMO_RETENTION_CYCLES, {
+      activeCycleId: 'cycle-6'
+    });
+    // Cycles 1, 2, 3 + 1 legacy row in cycle 5 = 4 deleted each.
+    expect(pruned).toEqual({ deletedBalls: 4, deletedOverResults: 4, minCycleToKeep: 4 });
 
     const remainingBalls = await Ball.find({ matchId: retentionMatchId }).sort({ seq: 1 }).lean();
     const remainingOvers = await OverResult.find({ matchId: retentionMatchId })
       .sort({ cycle: 1 })
       .lean();
-    expect(remainingBalls.map((b) => b.cycle)).toEqual(Array.from({ length: 20 }, (_, i) => i + 6));
-    expect(remainingOvers.map((o) => o.cycle)).toEqual(Array.from({ length: 20 }, (_, i) => i + 6));
+    expect(remainingBalls.map((b) => b.cycleId)).toEqual(['cycle-4', 'cycle-5', 'cycle-6']);
+    expect(remainingOvers.map((o) => o.cycleId)).toEqual(['cycle-4', 'cycle-5', 'cycle-6']);
 
     const matchAfter = await Match.findById(retentionMatchId).lean();
-    expect(matchAfter.lastSeq).toBe(25);
+    expect(matchAfter.lastSeq).toBe(7);
 
     const next = await appendBallAtomic(retentionMatchId, {
-      cycle: 25,
+      cycle: 6,
+      cycleId: 'cycle-6',
       innings: 1,
       over: 0,
       ballInOver: 2,
@@ -382,7 +483,54 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
       extraType: null,
       wicket: false
     });
-    expect(next.seq).toBe(26);
+    expect(next.seq).toBe(8);
+  });
+
+  it('pruneOldCycles never deletes legacy active-cycle rows when activeCycleId is null, undefined, or "legacy"', async () => {
+    const legacyMatchId = 'legacy-guard-test';
+    await Match.collection.insertOne({
+      _id: legacyMatchId,
+      title: 'Legacy Guard Match',
+      teams: {
+        teamA: 'A',
+        teamB: 'B',
+        teamAShort: 'A',
+        teamBShort: 'B',
+        innings1Team: 'A',
+        innings2Team: 'B'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: 3,
+      cycle: 1,
+      currentInnings: 1
+      // cycleId intentionally omitted to mirror pre-cycleId MongoDB docs!
+    });
+
+    await Ball.collection.insertMany([
+      { matchId: legacyMatchId, seq: 1, cycle: 1, cycleId: 'legacy', innings: 1, over: 0, ballInOver: 1, legal: true, batter: 'A', bowler: 'B', runsBat: 1, extras: 0, wicket: false },
+      { matchId: legacyMatchId, seq: 2, cycle: 1, cycleId: null, innings: 1, over: 0, ballInOver: 2, legal: true, batter: 'A', bowler: 'B', runsBat: 2, extras: 0, wicket: false },
+      { matchId: legacyMatchId, seq: 3, cycle: 1, innings: 1, over: 0, ballInOver: 3, legal: true, batter: 'A', bowler: 'B', runsBat: 4, extras: 0, wicket: false }
+    ]);
+
+    const rNull = await pruneOldCycles(legacyMatchId, 1, DEMO_RETENTION_CYCLES, { activeCycleId: null });
+    const rUndef = await pruneOldCycles(legacyMatchId, 1, DEMO_RETENTION_CYCLES, { activeCycleId: undefined });
+    const rLegacy = await pruneOldCycles(legacyMatchId, 1, DEMO_RETENTION_CYCLES, { activeCycleId: 'legacy' });
+    expect(rNull.deletedBalls).toBe(0);
+    expect(rUndef.deletedBalls).toBe(0);
+    expect(rLegacy.deletedBalls).toBe(0);
+    expect(await Ball.countDocuments({ matchId: legacyMatchId })).toBe(3);
+
+    // Classic match remains untouched regardless.
+    const classicBefore = await Ball.countDocuments({ matchId: CLASSIC_MATCH_ID });
+
+    // Once activeCycleId is a real UUID, legacy/null/missing rows are safely pruned without touching lastSeq.
+    const rUuid = await pruneOldCycles(legacyMatchId, 1, DEMO_RETENTION_CYCLES, {
+      activeCycleId: '11111111-2222-3333-4444-555555555555'
+    });
+    expect(rUuid.deletedBalls).toBe(3);
+    expect((await Match.findById(legacyMatchId).lean()).lastSeq).toBe(3);
+    expect(await Ball.countDocuments({ matchId: CLASSIC_MATCH_ID })).toBe(classicBefore);
   });
 
   it('GET /api/matches/:id/balls caps response at 5000 balls and supports paging by since', async () => {

@@ -20,11 +20,11 @@ A mobile-first, real-time cricket match centre built with the **MERN** stack (Mo
 | **M5** Fan chat (`5 / 10s` rate limit, 3-stage moderation, `422`, XSS-safe) | **Done** | Fail-open after local deterministic filter on AI timeout/error (documented in `ARCHITECTURE.md`). |
 | **M6** Async AI commentary queue, multilingual (`en`/`hinglish`/`hi`/`ta`), Ask the Match | **Done** | Public `/ask` (`60/min/IP` grader-safe limit), 15+ golden tests + numerical claim validator + template fallbacks. Live Gemini API tested via mock providers in CI. **Note:** Commentary automatically falls back to deterministic templates when Gemini is unconfigured, rate-limited, or times out (3s hard timeout). |
 | **G2** Idempotent innings summaries (3 highlights + WS push) | **Done** | Scoped by `(matchId, cycleId, innings)`. |
-| **M7** React 18 mobile-first UI (360px+), dark/light, a11y, PWA | **Done** | Service worker caches app shell + public `GET /api/matches` only. |
+| **M7** React 18 mobile-first UI (360px+), dark/light, a11y, PWA | **Done (local)** | Automated jsdom + Vite build verified; service worker caches app shell + public `GET /api/matches` only. Live browser PWA install/offline verification pending post-deploy. |
 | **Unique Features** Pressure/win-prob estimate, Reconnect Lab, Voice Ask, Language toggle | **Done** | Voice Ask uses Web Speech API (feature-detected). |
 | **Unique Feature #5** Wicket Web Push notifications (VAPID) | **Not done** | Intentionally skipped to keep focus on graded contracts and avoid VAPID setup overhead. |
 | **G1** Multi-instance Redis pub/sub hub | **Not done** | Design documented in `ARCHITECTURE.md` per scope. |
-| **Production WAN calibrated load test** | **Partial** | Prior Fly.io test confirmed 50/50 reliability; re-run `scripts/loadtest.js` after deploying `GET /api/time` for calibrated WAN latency. |
+| **Production WAN calibrated load test** | **Partial** | Prior Fly.io `--since 0` test (`2026-12-24T13:17Z`, `RTT 306 ms`) confirmed 50/50 reliability; re-run both `--since latest` and `--since 0` against Fly.io after deploying the latest replay optimizations. |
 | **Browser E2E / Lighthouse audit** | **Not done** | Automated tests cover Vitest + jsdom + Supertest + WS integration. |
 
 ---
@@ -105,9 +105,13 @@ npm --prefix client run test
 npm --prefix client run build
 
 # 50-client calibrated WebSocket load test (against running server)
-node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15
-# Against production Fly.io (after deploying GET /api/time):
-node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 30 --disconnects 15
+# Default --since latest (reads latest seq via REST, connects with since=latest-5):
+node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15 --since latest
+# Full retained replay mode (--since 0):
+node scripts/loadtest.js --url ws://127.0.0.1:4000 --matchId demo --clients 50 --duration 12 --disconnects 15 --since 0
+# Against production Fly.io (after deploying latest main):
+node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15 --since latest
+node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId demo --clients 50 --duration 60 --disconnects 15 --since 0
 ```
 
 ---
@@ -133,7 +137,13 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 | `POST /api/matches/:id/chat` | Bearer | `201`, `400`, `401`, `404`, `422`, `429` | `{ text }`; `422` moderation block (`{ error, reason }`), `429` (`5/10s/user` + `Retry-After`) |
 | `POST /api/matches/:id/ask` | Public | `200`, `400`, `404`, `429` | `{ question }` (1–300 chars) → `{ answer, facts, intent, source }`. Rate-limited **60 req / 60s / IP** (`Retry-After` on `429`) to protect Gemini quota without blocking single-IP graders; prompt-injection & number-grounding checks enabled. |
 | `GET /api/matches/:id/summaries` | Public | `200`, `404` | `{ summaries: [...] }` (3 highlights per innings, scoped to active `cycleId`) |
-| `WS /ws?matchId=<id>&since=<seq>` | Public | Close `4000`/`4004`/`4008` | Streams `ball`, `commentary`, `chat`, `leaderboard`, `summary` |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Close `4000`/`4004`/`4008` | `since` omitted = **live only** (no history). Explicit `since=<n>` (including `0`) replays `seq > n` ascending with drain-wait backpressure. Streams `ball`, `commentary`, `chat`, `leaderboard`, `summary`. |
+
+> **Connect-time replay cost reductions:**
+> - **Live-only default:** Connecting to `/ws?matchId=demo` with no `since` parameter streams live balls only.
+> - **3-cycle `demo` retention:** Keeps the current cycle plus the 2 previous ones (~800 balls) and prunes legacy-cycle rows on startup and cycle rollover while keeping `lastSeq` strictly monotonic.
+> - **Slimmed ball payload:** REST and WS balls omit null nullable fields (`nonStriker`, `extraType`, `wicketKind`, `dismissed`) and omit `commentary` when all languages are null; required contract fields plus `runs` and `isWicket` aliases are always included when carrying values.
+> - **Replay drain-wait backpressure:** Large replays (`since=0` with 800–2,000+ balls) wait for the socket buffer to drain (`256 KiB` high-water mark) instead of terminating healthy clients.
 
 > **Ambiguities & contract decisions noted honestly:**
 > - `GET /api/matches` returns `{ matches: [...] }` (consistent with `{ balls: [...] }` and `{ status: "ok" }`).
@@ -172,7 +182,7 @@ Invoke-RestMethod https://krikbuzz-live-karuppasamy.fly.dev/api/health
 ### Where AI Assisted During Development
 - Scaffolding MERN project layout, Mongoose schemas/indexes, Express middleware, and Docker/Fly.io configs.
 - Implementing the pure `computeScorecard(balls)` engine, `MatchSimulator`, batched WS replay handoff, `cycleId` isolation, rate-limiting/moderation pipeline, grounded Ask-the-Match validator, commentary queue, and React 18 PWA components.
-- Writing Vitest/Supertest/Testing-Library test suites (82 backend + 13 frontend = 95 total) and `scripts/loadtest.js` with RTT clock-skew calibration.
+- Writing Vitest/Supertest/Testing-Library test suites (87 backend + 14 frontend = 101 total) and `scripts/loadtest.js` with RTT clock-skew calibration.
 - Drafting documentation (`README.md`, `ARCHITECTURE.md`, GitHub Actions CI workflow).
 
 ### Verified & Owned by Me

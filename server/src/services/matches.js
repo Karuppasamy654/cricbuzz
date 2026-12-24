@@ -9,17 +9,21 @@ export const DEMO_MATCH_ID = 'demo';
 export const CLASSIC_MATCH_ID = 'classic-1';
 export const REPLAY_BATCH_SIZE = 500;
 export const MAX_BALLS_LIMIT = 5000;
-export const DEMO_RETENTION_CYCLES = 20;
+// Retain current cycle + 2 previous cycles (~800 balls total for T20 demo).
+export const DEMO_RETENTION_CYCLES = 3;
 
 /**
- * Formats a persisted Ball lean document into a clean API / WS payload.
+ * Formats a persisted Ball lean document into a slim API / WS payload.
+ * Omits nullable fields (`nonStriker`, `extraType`, `wicketKind`, `dismissed`)
+ * when null/undefined and omits `commentary` when all languages are null.
+ * Always keeps contract fields and aliases (`runs`, `isWicket`) when present.
  */
 export function serializeBall(doc) {
   const runsBat = Number(doc.runsBat || 0);
   const extras = Number(doc.extras || 0);
   const wicket = Boolean(doc.wicket);
 
-  return {
+  const out = {
     ...(doc._id ? { id: String(doc._id) } : {}),
     matchId: doc.matchId,
     seq: doc.seq,
@@ -30,19 +34,31 @@ export function serializeBall(doc) {
     ballInOver: doc.ballInOver,
     legal: Boolean(doc.legal),
     batter: doc.batter,
-    nonStriker: doc.nonStriker ?? null,
     bowler: doc.bowler,
     runsBat,
     extras,
     runs: runsBat + extras,
-    extraType: doc.extraType ?? null,
     wicket,
     isWicket: wicket,
-    wicketKind: doc.wicketKind ?? null,
-    dismissed: doc.dismissed ?? null,
-    commentary: doc.commentary ?? { en: null, hinglish: null, hi: null, ta: null },
     createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : doc.createdAt
   };
+
+  if (doc.nonStriker != null) out.nonStriker = doc.nonStriker;
+  if (doc.extraType != null) out.extraType = doc.extraType;
+  if (doc.wicketKind != null) out.wicketKind = doc.wicketKind;
+  if (doc.dismissed != null) out.dismissed = doc.dismissed;
+
+  if (doc.commentary && typeof doc.commentary === 'object') {
+    const slimCommentary = {};
+    for (const [lang, text] of Object.entries(doc.commentary)) {
+      if (text != null) slimCommentary[lang] = text;
+    }
+    if (Object.keys(slimCommentary).length > 0) {
+      out.commentary = slimCommentary;
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -380,18 +396,35 @@ export async function getMatchDetails(matchId) {
 
 /**
  * Retention policy for the looping `demo` match: keeps only the most recent
- * `keepCycles` cycles of balls and their overResults. NEVER modifies
- * `matches.lastSeq` so `seq` remains strictly increasing forever.
+ * `keepCycles` cycles (default 3: current + 2 previous, ~800 balls) of balls
+ * and their overResults, and prunes legacy-cycle rows (`cycleId: 'legacy'` or
+ * missing/null) ONLY when `activeCycleId` is a non-empty, non-legacy cycle ID.
+ * NEVER modifies `matches.lastSeq` so `seq` remains strictly increasing forever.
  */
-export async function pruneOldCycles(matchId, currentCycle, keepCycles = DEMO_RETENTION_CYCLES) {
-  const minCycleToKeep = currentCycle - keepCycles + 1;
-  if (minCycleToKeep <= 1) {
-    return { deletedBalls: 0, deletedOverResults: 0, minCycleToKeep: 1 };
+export async function pruneOldCycles(
+  matchId,
+  currentCycle,
+  keepCycles = DEMO_RETENTION_CYCLES,
+  { activeCycleId = null, pruneLegacy = true } = {}
+) {
+  const minCycleToKeep = Math.max(1, currentCycle - keepCycles + 1);
+  const clauses = [];
+
+  if (minCycleToKeep > 1) {
+    clauses.push({ cycle: { $lt: minCycleToKeep } });
+  }
+  if (pruneLegacy && activeCycleId && activeCycleId !== 'legacy') {
+    clauses.push({ cycleId: 'legacy' }, { cycleId: null }, { cycleId: { $exists: false } });
   }
 
+  if (clauses.length === 0) {
+    return { deletedBalls: 0, deletedOverResults: 0, minCycleToKeep };
+  }
+
+  const filter = { matchId, $or: clauses };
   const [ballRes, overRes] = await Promise.all([
-    Ball.deleteMany({ matchId, cycle: { $lt: minCycleToKeep } }),
-    OverResult.deleteMany({ matchId, cycle: { $lt: minCycleToKeep } })
+    Ball.deleteMany(filter),
+    OverResult.deleteMany(filter)
   ]);
 
   const deletedBalls = ballRes.deletedCount || 0;

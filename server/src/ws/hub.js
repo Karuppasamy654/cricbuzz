@@ -9,7 +9,9 @@ export const WS_CLOSE_UNKNOWN_MATCH = 4004;
 export const WS_CLOSE_BACKPRESSURE = 4008;
 
 const DEFAULT_HEARTBEAT_MS = 20_000;
-const DEFAULT_MAX_BUFFERED_AMOUNT = 1024 * 1024; // 1 MiB
+const DEFAULT_MAX_BUFFERED_AMOUNT = 1024 * 1024; // 1 MiB (live broadcast limit)
+const DEFAULT_REPLAY_HIGH_WATER_MARK = 256 * 1024; // 256 KiB (replay drain pause threshold)
+const DEFAULT_REPLAY_DRAIN_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUFFER_ITEMS = 1000;
 
 /**
@@ -52,17 +54,22 @@ async function defaultFetchBallsBatchSince(matchId, since, batchSize) {
  * WebSocket hub attached to the HTTP server at `/ws`.
  *
  * Replay handoff algorithm (gap-free, duplicate-free):
- * 1. Parse `matchId` and `since` (non-integer -> 0). Close 4000 if no matchId.
- * 2. Register socket in the match room IMMEDIATELY in `mode: "buffering"` with
- *    `buffer: []` and `lastSentSeq: since` so NO live event emitted while we
- *    query MongoDB can be lost.
- * 3. Verify match exists (close 4004 if unknown) and fetch all DB balls with
- *    `seq > since` ordered ascending.
- * 4. Send each replayed ball whose `seq > lastSentSeq`, advancing `lastSentSeq`.
- * 5. Flush `buffer`: for ball messages, skip any `seq <= lastSentSeq` (de-dupe
- *    overlap between DB replay and live buffer), send the rest in order, and
- *    advance `lastSentSeq`. Non-ball messages are forwarded in order.
- * 6. Clear `buffer` and switch `mode` to `"live"`.
+ * - **since omitted = live only:** if the `since` query parameter is absent, skip
+ *   DB history replay completely and stream only live balls/events emitted after
+ *   connection.
+ * - **explicit `since=<n>` (including `0`):** replay all `seq > n` ascending,
+ *   using the full handoff below:
+ *   1. Parse `matchId` (close 4000 if missing) and `since` (non-integer -> 0).
+ *   2. Register socket in the match room IMMEDIATELY in `mode: "buffering"` with
+ *      `buffer: []` and `lastSentSeq: since` so NO live event emitted while we
+ *      query MongoDB can be lost.
+ *   3. Verify match exists (close 4004 if unknown). Unless `since` was omitted,
+ *      stream DB balls with `seq > since` in cursor batches of 500, pausing to
+ *      let the socket buffer drain instead of terminating healthy replaying clients.
+ *   4. Flush `buffer` (looping while new items arrive during async drain): for
+ *      ball messages, skip any `seq <= lastSentSeq` (de-dupe overlap), send the
+ *      rest in order, and advance `lastSentSeq`.
+ *   5. Switch `mode` to `"live"`.
  */
 export class MatchWebSocketHub {
   /**
@@ -71,6 +78,8 @@ export class MatchWebSocketHub {
    *   path?: string,
    *   heartbeatIntervalMs?: number,
    *   maxBufferedAmount?: number,
+   *   replayHighWaterMark?: number,
+   *   replayDrainTimeoutMs?: number,
    *   maxBufferItems?: number,
    *   matchExists?: (matchId: string) => Promise<boolean>,
    *   fetchBallsSince?: (matchId: string, since: number) => Promise<Array<object>>,
@@ -81,6 +90,8 @@ export class MatchWebSocketHub {
     this.path = options.path || '/ws';
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
     this.maxBufferedAmount = options.maxBufferedAmount ?? DEFAULT_MAX_BUFFERED_AMOUNT;
+    this.replayHighWaterMark = options.replayHighWaterMark ?? DEFAULT_REPLAY_HIGH_WATER_MARK;
+    this.replayDrainTimeoutMs = options.replayDrainTimeoutMs ?? DEFAULT_REPLAY_DRAIN_TIMEOUT_MS;
     this.maxBufferItems = options.maxBufferItems ?? DEFAULT_MAX_BUFFER_ITEMS;
     this.replayBatchSize = options.replayBatchSize ?? REPLAY_BATCH_SIZE;
     this.matchExists = options.matchExists || defaultMatchExists;
@@ -220,14 +231,108 @@ export class MatchWebSocketHub {
     }
   }
 
+  #waitForReplayDrain(client, deadline) {
+    const ws = client.ws;
+
+    return new Promise((resolve) => {
+      let finished = false;
+      let pollTimer = null;
+      const rawSocket = ws._socket;
+
+      const cleanup = () => {
+        if (pollTimer) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        rawSocket?.removeListener?.('drain', onDrain);
+        ws.removeListener('close', onClose);
+        ws.removeListener('error', onClose);
+      };
+
+      const done = (ok) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolve(ok);
+      };
+
+      const check = () => {
+        if (client.closed || ws.readyState !== WebSocket.OPEN) {
+          done(false);
+          return;
+        }
+        if (ws.bufferedAmount < this.replayHighWaterMark) {
+          done(true);
+          return;
+        }
+        if (Date.now() >= deadline) {
+          logger.warn('Terminating stalled WebSocket replay after drain timeout', {
+            matchId: client.matchId,
+            bufferedAmount: ws.bufferedAmount
+          });
+          this.#removeClient(client);
+          try {
+            ws.close(WS_CLOSE_BACKPRESSURE, 'Client replay drain timeout');
+          } catch {
+            // Ignore close errors before terminate.
+          }
+          ws.terminate();
+          done(false);
+          return;
+        }
+        pollTimer = setTimeout(check, 10);
+        pollTimer.unref?.();
+      };
+
+      const onDrain = () => check();
+      const onClose = () => done(false);
+
+      rawSocket?.on?.('drain', onDrain);
+      ws.once('close', onClose);
+      ws.once('error', onClose);
+      check();
+    });
+  }
+
+  /**
+   * Replay-mode send: waits for the socket buffer to drain instead of killing
+   * healthy clients reconnecting with `since=0` (~800-2000+ balls), bounded by
+   * a single overall `replayDeadline` shared across the entire replay.
+   */
+  async #sendReplayWithBackpressure(client, payload, replayDeadline) {
+    const ws = client.ws;
+    if (ws.readyState !== WebSocket.OPEN) {
+      this.#removeClient(client);
+      return false;
+    }
+
+    if (ws.bufferedAmount >= this.replayHighWaterMark) {
+      const drained = await this.#waitForReplayDrain(client, replayDeadline);
+      if (!drained || client.closed || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+    }
+
+    try {
+      ws.send(payload);
+      return true;
+    } catch {
+      this.#removeClient(client);
+      return false;
+    }
+  }
+
   async #handleConnection(ws, req) {
     let matchId = '';
     let since = 0;
+    let liveOnly = true;
 
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       matchId = (url.searchParams.get('matchId') || '').trim();
-      since = parseSinceParam(url.searchParams.get('since'));
+      // since omitted = live only (skip DB history replay).
+      liveOnly = !url.searchParams.has('since');
+      since = liveOnly ? 0 : parseSinceParam(url.searchParams.get('since'));
     } catch {
       ws.close(WS_CLOSE_BAD_REQUEST, 'Invalid WebSocket URL');
       return;
@@ -275,65 +380,73 @@ export class MatchWebSocketHub {
         return;
       }
 
-      // Step 3 & 4: Stream missed balls in bounded cursor batches of 500,
-      // respecting backpressure and yielding between batches so live traffic
-      // and heartbeats are never starved.
-      let cursor = since;
-      while (true) {
-        if (client.closed || ws.readyState !== WebSocket.OPEN) {
-          this.#removeClient(client);
-          return;
-        }
+      // Single overall deadline shared across the entire replay & buffer drain
+      // so a trickling slow consumer cannot reset the timeout indefinitely.
+      const replayDeadline = Date.now() + this.replayDrainTimeoutMs;
 
-        const batch = await this.fetchBallsBatchSince(matchId, cursor, this.replayBatchSize);
-        if (client.closed || ws.readyState !== WebSocket.OPEN) {
-          this.#removeClient(client);
-          return;
-        }
-
-        if (!batch || batch.length === 0) break;
-
-        let advanced = false;
-        for (const ball of batch) {
+      // Step 3 & 4: Stream missed balls in bounded cursor batches of 500
+      // (skipped when `since` was omitted -> live only), waiting for socket
+      // drain instead of killing healthy clients during large replays.
+      if (!liveOnly) {
+        let cursor = since;
+        while (true) {
           if (client.closed || ws.readyState !== WebSocket.OPEN) {
             this.#removeClient(client);
             return;
           }
-          if (typeof ball.seq !== 'number' || ball.seq <= client.lastSentSeq) continue;
 
-          const ballTs = ball.createdAt ? new Date(ball.createdAt).getTime() : Date.now();
-          const payload = serializeBallMessage(ball, Number.isFinite(ballTs) ? ballTs : Date.now());
-          if (!this.#sendWithBackpressure(client, payload)) return;
-          client.lastSentSeq = ball.seq;
-          cursor = ball.seq;
-          advanced = true;
+          const batch = await this.fetchBallsBatchSince(matchId, cursor, this.replayBatchSize);
+          if (client.closed || ws.readyState !== WebSocket.OPEN) {
+            this.#removeClient(client);
+            return;
+          }
+
+          if (!batch || batch.length === 0) break;
+
+          let advanced = false;
+          for (const ball of batch) {
+            if (client.closed || ws.readyState !== WebSocket.OPEN) {
+              this.#removeClient(client);
+              return;
+            }
+            if (typeof ball.seq !== 'number' || ball.seq <= client.lastSentSeq) continue;
+
+            const ballTs = ball.createdAt ? new Date(ball.createdAt).getTime() : Date.now();
+            const payload = serializeBallMessage(ball, Number.isFinite(ballTs) ? ballTs : Date.now());
+            if (!(await this.#sendReplayWithBackpressure(client, payload, replayDeadline))) return;
+            client.lastSentSeq = ball.seq;
+            cursor = ball.seq;
+            advanced = true;
+          }
+
+          // Stop if legacy single-shot fetcher was used, final partial batch reached,
+          // or cursor made no forward progress.
+          if (this.usingSingleShotReplay || batch.length < this.replayBatchSize || !advanced) {
+            break;
+          }
+
+          // Yield to the event loop between batches so heartbeats/live broadcasts proceed.
+          await new Promise((resolve) => setImmediate(resolve));
         }
-
-        // Stop if legacy single-shot fetcher was used, final partial batch reached,
-        // or cursor made no forward progress.
-        if (this.usingSingleShotReplay || batch.length < this.replayBatchSize || !advanced) {
-          break;
-        }
-
-        // Yield to the event loop between batches so heartbeats/live broadcasts proceed.
-        await new Promise((resolve) => setImmediate(resolve));
       }
 
-      // Step 5: Flush live events buffered during replay, de-duping balls by seq.
-      // Loop until buffer is empty (send is synchronous, so a single drain suffices).
-      const pending = client.buffer;
-      client.buffer = [];
-      for (const item of pending) {
-        if (client.closed || ws.readyState !== WebSocket.OPEN) {
-          this.#removeClient(client);
-          return;
-        }
-        if (item.kind === 'ball') {
-          if (item.seq <= client.lastSentSeq) continue;
-          if (!this.#sendWithBackpressure(client, item.payload)) return;
-          client.lastSentSeq = item.seq;
-        } else {
-          if (!this.#sendWithBackpressure(client, item.payload)) return;
+      // Step 5: Flush live events buffered during validation/replay (looping in
+      // case more live events arrive while awaiting socket drain), de-duping by seq.
+      while (client.buffer.length > 0) {
+        const pending = client.buffer;
+        client.buffer = [];
+        for (const item of pending) {
+          if (client.closed || ws.readyState !== WebSocket.OPEN) {
+            this.#removeClient(client);
+            return;
+          }
+          if (item.kind === 'ball') {
+            if (item.seq <= client.lastSentSeq) continue;
+            if (!(await this.#sendReplayWithBackpressure(client, item.payload, replayDeadline))) return;
+            client.lastSentSeq = item.seq;
+          } else {
+            if (!(await this.#sendReplayWithBackpressure(client, item.payload, replayDeadline))) return;
+          }
         }
       }
 

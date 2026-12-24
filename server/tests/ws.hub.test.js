@@ -156,6 +156,178 @@ describe('WebSocket hub unit tests (Phase 3)', () => {
     }
   });
 
+  it('omitting since sends NO history and streams only live balls (since omitted = live only)', async () => {
+    const events = new EventEmitter();
+    let replayCalls = 0;
+    let existsResolve;
+    const existsGate = new Promise((resolve) => {
+      existsResolve = resolve;
+    });
+    let existsStartedResolve;
+    const existsStarted = new Promise((resolve) => {
+      existsStartedResolve = resolve;
+    });
+
+    const server = http.createServer();
+    const hub = attachWebSocketHub(server, {
+      events,
+      matchExists: async (id) => {
+        existsStartedResolve(id);
+        await existsGate;
+        return id === 'demo';
+      },
+      fetchBallsSince: async () => {
+        replayCalls += 1;
+        return [makeBall(1), makeBall(2), makeBall(3)];
+      },
+      heartbeatIntervalMs: 60_000
+    });
+
+    const port = await listenRandomPort(server);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo`);
+    const collector = collectMessages(ws, (msgs) => msgs.length >= 2);
+
+    try {
+      await existsStarted;
+      // Live ball emitted during matchExists check is buffered and delivered in order.
+      events.emit('ball', { matchId: 'demo', ball: makeBall(4), serverTs: Date.now() });
+      existsResolve();
+      await new Promise((r) => setTimeout(r, 30));
+      events.emit('ball', { matchId: 'demo', ball: makeBall(5), serverTs: Date.now() });
+
+      const msgs = await collector.done;
+      expect(replayCalls).toBe(0);
+      expect(msgs.map((m) => m.seq)).toEqual([4, 5]);
+    } finally {
+      ws.close();
+      await hub.close();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  it('replay waits for socket drain instead of terminating a healthy client (2,000 balls)', async () => {
+    const totalBalls = 2000;
+    const server = http.createServer();
+    const allBalls = Array.from({ length: totalBalls }, (_, i) => makeBall(i + 1));
+    let simulatedBuffered = 0;
+    let drainWaits = 0;
+
+    const hub = attachWebSocketHub(server, {
+      matchExists: async () => true,
+      replayBatchSize: 500,
+      replayHighWaterMark: 1024,
+      maxBufferedAmount: 512, // lower than simulated spike to prove replay waits instead of killing!
+      replayDrainTimeoutMs: 10_000,
+      fetchBallsBatchSince: async (_id, since, batchSize) => {
+        return allBalls.filter((b) => b.seq > since).slice(0, batchSize);
+      },
+      heartbeatIntervalMs: 60_000
+    });
+
+    // Simulate periodic buffer spikes above maxBufferedAmount that drain after 15ms.
+    const origAttach = hub.wss.listeners('connection')[0];
+    hub.wss.removeAllListeners('connection');
+    hub.wss.on('connection', (ws, req) => {
+      Object.defineProperty(ws, 'bufferedAmount', {
+        get: () => simulatedBuffered,
+        configurable: true
+      });
+      const origSend = ws.send.bind(ws);
+      let sent = 0;
+      ws.send = (data, ...rest) => {
+        sent += 1;
+        if (sent === 300 || sent === 1100 || sent === 1700) {
+          simulatedBuffered = 2 * 1024 * 1024;
+          drainWaits += 1;
+          setTimeout(() => {
+            simulatedBuffered = 0;
+            ws._socket?.emit('drain');
+          }, 15);
+        }
+        return origSend(data, ...rest);
+      };
+      origAttach(ws, req);
+    });
+
+    const port = await listenRandomPort(server);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+
+    try {
+      const received = [];
+      await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error(`Timed out after ${received.length}/${totalBalls} balls`));
+        }, 10_000);
+        ws.on('message', (raw) => {
+          received.push(JSON.parse(raw.toString()));
+          if (received.length >= totalBalls) {
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        ws.on('close', (code) => {
+          if (received.length < totalBalls) {
+            clearTimeout(timeout);
+            reject(new Error(`Closed early with code=${code} after ${received.length}/${totalBalls} balls`));
+          }
+        });
+        ws.on('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+      });
+
+      expect(drainWaits).toBeGreaterThanOrEqual(3);
+      expect(received.length).toBe(totalBalls);
+      for (let i = 0; i < totalBalls; i++) {
+        expect(received[i].type).toBe('ball');
+        expect(received[i].seq).toBe(i + 1);
+      }
+    } finally {
+      ws.close();
+      await hub.close();
+      await new Promise((r) => server.close(r));
+    }
+  }, 15_000);
+
+  it('replay enforces a single overall deadline and closes stalled clients with 4008', async () => {
+    const server = http.createServer();
+    const hub = attachWebSocketHub(server, {
+      matchExists: async () => true,
+      replayHighWaterMark: 100,
+      replayDrainTimeoutMs: 120,
+      fetchBallsBatchSince: async () => [makeBall(1), makeBall(2), makeBall(3)],
+      heartbeatIntervalMs: 60_000
+    });
+
+    const origAttach = hub.wss.listeners('connection')[0];
+    hub.wss.removeAllListeners('connection');
+    hub.wss.on('connection', (ws, req) => {
+      // Permanently stuck buffer above replayHighWaterMark (never drains).
+      Object.defineProperty(ws, 'bufferedAmount', {
+        get: () => 512 * 1024,
+        configurable: true
+      });
+      origAttach(ws, req);
+    });
+
+    const port = await listenRandomPort(server);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+
+    try {
+      const started = Date.now();
+      const closeInfo = await waitForClose(ws);
+      const elapsed = Date.now() - started;
+      expect(closeInfo.code).toBe(4008);
+      expect(elapsed).toBeGreaterThanOrEqual(100);
+      expect(elapsed).toBeLessThan(2000);
+      expect(hub.getClientCount('demo')).toBe(0);
+    } finally {
+      await hub.close();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   it('closes with clear codes for missing (4000) and unknown (4004) matchId', async () => {
     const server = http.createServer();
     const hub = attachWebSocketHub(server, {
