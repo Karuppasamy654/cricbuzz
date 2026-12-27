@@ -56,9 +56,11 @@ async function main() {
     mode: config.SIMULATOR_LEADER,
     redisClient: getRedisCommandClient(),
     onAcquire: () => {
+      simulator.setLeader(true);
       if (config.SIMULATOR_AUTOSTART) simulator.start();
     },
     onRelease: () => {
+      simulator.setLeader(false);
       simulator.stop();
     }
   });

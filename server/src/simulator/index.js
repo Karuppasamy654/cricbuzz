@@ -115,12 +115,55 @@ export class MatchSimulator {
     this.rng = options.rng || Math.random;
     this.timer = null;
     this.inFlight = false;
+    // In-memory state cache enabled ONLY on the elected simulator leader.
+    // Reloaded on startup, leadership change, new cycle, external seq jump, or any write error.
+    this.isLeader = false;
+    this.cachedState = null; // { match, cycle, cycleId, cycleBalls, lockedOvers: Set<string> }
     // Serializes concurrent step/fastForward/restart calls cleanly.
     this.queue = Promise.resolve();
   }
 
-  start() {
+  /**
+   * Called by the leader elector on leadership acquire/release.
+   * Always clears cached state so the new leader reloads authoritative MongoDB state.
+   */
+  setLeader(active) {
+    this.isLeader = Boolean(active);
+    this.invalidateState();
+  }
+
+  invalidateState() {
+    this.cachedState = null;
+  }
+
+  #buildLockedOvers(cycleId, balls) {
+    const locked = new Set();
+    for (const b of balls) {
+      locked.add(`${cycleId}:${b.innings}:${b.over}`);
+    }
+    return locked;
+  }
+
+  async #loadStateFromDb() {
+    const match = await Match.findById(this.matchId).lean();
+    if (!match) {
+      throw new Error(`Match "${this.matchId}" does not exist`);
+    }
+    const cycle = match.cycle || 1;
+    const cycleId = match.cycleId || 'legacy';
+    const cycleBalls = await Ball.find({ matchId: this.matchId, cycle }).sort({ seq: 1 }).lean();
+    return {
+      match,
+      cycle,
+      cycleId,
+      cycleBalls,
+      lockedOvers: this.#buildLockedOvers(cycleId, cycleBalls)
+    };
+  }
+
+  async start() {
     if (this.timer) return;
+    this.invalidateState();
     this.timer = setInterval(() => {
       if (this.inFlight) return;
       this.step().catch((err) => {
@@ -143,6 +186,7 @@ export class MatchSimulator {
       this.timer = null;
       logger.info('Match simulator stopped', { matchId: this.matchId });
     }
+    this.invalidateState();
   }
 
   enqueue(fn) {
@@ -180,7 +224,20 @@ export class MatchSimulator {
       ).lean();
 
       if (!updated) {
+        this.invalidateState();
         throw new Error(`Match "${this.matchId}" not found for simulator restart`);
+      }
+
+      if (this.isLeader) {
+        this.cachedState = {
+          match: updated,
+          cycle: updated.cycle || 1,
+          cycleId: updated.cycleId || 'legacy',
+          cycleBalls: [],
+          lockedOvers: new Set()
+        };
+      } else {
+        this.invalidateState();
       }
 
       logger.info('Started new simulated match cycle', {
@@ -224,186 +281,254 @@ export class MatchSimulator {
   async #emitSingleBall() {
     const hrMs = (startNs) => Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(1));
     const totalStartNs = process.hrtime.bigint();
+    let dbRoundTrips = 0;
 
-    let match = await Match.findById(this.matchId).lean();
-    if (!match) {
-      throw new Error(`Match "${this.matchId}" does not exist`);
-    }
+    try {
+      const dbReadStartNs = process.hrtime.bigint();
+      let cacheHit = false;
+      let state;
 
-    // Auto-loop: if the previous cycle finished, start a fresh cycle with a new cycleId
-    // while keeping seq strictly increasing forever.
-    if (match.status === 'completed') {
-      match = await Match.findOneAndUpdate(
-        { _id: this.matchId },
-        {
-          $inc: { cycle: 1 },
-          $set: {
-            cycleId: crypto.randomUUID(),
-            status: 'live',
-            currentInnings: 1,
-            target: null,
-            resultText: null
-          }
-        },
-        { new: true }
-      ).lean();
-
-      // Durable replay default: only prune historical cycles when explicitly enabled.
-      if (process.env.DEMO_PRUNE_OLD_CYCLES === 'true') {
-        await pruneOldCycles(this.matchId, match.cycle, undefined, {
-          activeCycleId: match.cycleId
-        }).catch((err) => {
-          logger.warn('Failed to prune old cycles on auto-loop', {
-            matchId: this.matchId,
-            error: err instanceof Error ? err.message : String(err)
-          });
-        });
+      if (this.isLeader && this.cachedState) {
+        state = this.cachedState;
+        cacheHit = true;
+      } else {
+        state = await this.#loadStateFromDb();
+        dbRoundTrips += 2; // Match.findById + Ball.find
+        if (this.isLeader) {
+          this.cachedState = state;
+        }
       }
-    }
 
-    const cycle = match.cycle || 1;
-    const cycleId = match.cycleId || 'legacy';
-    const oversLimit = match.format || 20;
-    const maxLegalBalls = oversLimit * 6;
-    const innings = match.currentInnings === 2 ? 2 : 1;
+      let match = state.match;
 
-    const dbReadStartNs = process.hrtime.bigint();
-    const cycleBalls = await Ball.find({ matchId: this.matchId, cycle }).sort({ seq: 1 }).lean();
-    const dbReadMs = hrMs(dbReadStartNs);
+      // Auto-loop: if the previous cycle finished, start a fresh cycle with a new cycleId
+      // while keeping seq strictly increasing forever.
+      if (match.status === 'completed') {
+        match = await Match.findOneAndUpdate(
+          { _id: this.matchId },
+          {
+            $inc: { cycle: 1 },
+            $set: {
+              cycleId: crypto.randomUUID(),
+              status: 'live',
+              currentInnings: 1,
+              target: null,
+              resultText: null
+            }
+          },
+          { new: true }
+        ).lean();
+        dbRoundTrips += 1;
 
-    const battingTeam = innings === 1 ? match.teams.innings1Team : match.teams.innings2Team;
-    const bowlingTeam = innings === 1 ? match.teams.innings2Team : match.teams.innings1Team;
+        state = {
+          match,
+          cycle: match.cycle || 1,
+          cycleId: match.cycleId || 'legacy',
+          cycleBalls: [],
+          lockedOvers: new Set()
+        };
+        if (this.isLeader) {
+          this.cachedState = state;
+        }
+        cacheHit = false;
 
-    const st = reconstructInningsState(cycleBalls, innings, battingTeam, bowlingTeam);
-    const outcome = pickOutcome(this.rng);
-    const wicketKind = outcome.wicket ? pickWicketKind(this.rng) : null;
-    const dismissed = outcome.wicket ? st.striker : null;
+        // Durable replay default: only prune historical cycles when explicitly enabled.
+        if (process.env.DEMO_PRUNE_OLD_CYCLES === 'true') {
+          await pruneOldCycles(this.matchId, match.cycle, undefined, {
+            activeCycleId: match.cycleId
+          }).catch((err) => {
+            logger.warn('Failed to prune old cycles on auto-loop', {
+              matchId: this.matchId,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          });
+        }
+      }
 
-    // 0. Atomically lock the target over across all instances BEFORE inserting its first ball
-    //    so concurrent prediction submissions serialize cleanly against ball delivery.
-    const lockStartNs = process.hrtime.bigint();
-    await lockOverForBall({
-      matchId: this.matchId,
-      cycleId,
-      innings,
-      over: st.over
-    });
-    const lockMs = hrMs(lockStartNs);
+      const dbReadMs = hrMs(dbReadStartNs);
 
-    // 1. Persist BEFORE broadcasting (atomic seq via $inc + guarded insert retry).
-    const dbWriteStartNs = process.hrtime.bigint();
-    const ball = await appendBallAtomic(this.matchId, {
-      cycle,
-      cycleId,
-      innings,
-      over: st.over,
-      ballInOver: st.ballInOver,
-      legal: outcome.legal,
-      batter: st.striker,
-      nonStriker: st.nonStriker,
-      bowler: st.bowler,
-      runsBat: outcome.runsBat,
-      extras: outcome.extras,
-      extraType: outcome.extraType,
-      wicket: outcome.wicket,
-      wicketKind,
-      dismissed
-    });
-    const dbWriteMs = hrMs(dbWriteStartNs);
+      const cycle = state.cycle;
+      const cycleId = state.cycleId;
+      const cycleBalls = state.cycleBalls;
+      const oversLimit = match.format || 20;
+      const maxLegalBalls = oversLimit * 6;
+      const innings = match.currentInnings === 2 ? 2 : 1;
 
-    const scorecardStartNs = process.hrtime.bigint();
-    const allCycleBalls = [...cycleBalls, ball];
-    const scorecard = computeScorecard(allCycleBalls, {
-      target: match.target,
-      oversLimit
-    });
-    const scorecardMs = hrMs(scorecardStartNs);
+      const battingTeam = innings === 1 ? match.teams.innings1Team : match.teams.innings2Team;
+      const bowlingTeam = innings === 1 ? match.teams.innings2Team : match.teams.innings1Team;
 
-    // 2. Broadcast immediately via EventEmitter (nothing slow sits before broadcast!).
-    const broadcastStartNs = process.hrtime.bigint();
-    const serverTs = Date.now();
-    matchEvents.emit('ball', {
-      matchId: this.matchId,
-      ball,
-      scorecard,
-      serverTs
-    });
-    const broadcastMs = hrMs(broadcastStartNs);
+      const st = reconstructInningsState(cycleBalls, innings, battingTeam, bowlingTeam);
+      const outcome = pickOutcome(this.rng);
+      const wicketKind = outcome.wicket ? pickWicketKind(this.rng) : null;
+      const dismissed = outcome.wicket ? st.striker : null;
 
-    // 3. Advance innings / match lifecycle after broadcast.
-    const postEmitStartNs = process.hrtime.bigint();
-    if (outcome.legal && st.ballInOver === 6) {
-      await markOverCompleted({
-        matchId: this.matchId,
+      // 0. Atomically lock the target over across all instances BEFORE inserting its first ball
+      //    so concurrent prediction submissions serialize cleanly against ball delivery.
+      //    Fast path: once the leader has locked this cycleId+innings+over, skip the DB round trip
+      //    for balls 2..6 (OverLock is monotonic and never reopens).
+      const overKey = `${cycleId}:${innings}:${st.over}`;
+      const lockStartNs = process.hrtime.bigint();
+      if (!cacheHit || !state.lockedOvers.has(overKey)) {
+        await lockOverForBall({
+          matchId: this.matchId,
+          cycleId,
+          innings,
+          over: st.over
+        });
+        dbRoundTrips += 1;
+        state.lockedOvers.add(overKey);
+      }
+      const lockMs = hrMs(lockStartNs);
+
+      // 1. Persist BEFORE broadcasting (atomic seq via $inc + guarded insert retry).
+      const prevLastSeq = Number.isInteger(match.lastSeq) ? match.lastSeq : null;
+      const dbWriteStartNs = process.hrtime.bigint();
+      const ball = await appendBallAtomic(this.matchId, {
+        cycle,
         cycleId,
         innings,
-        over: st.over
-      }).catch(() => {});
-    }
-    const innLegal = st.legalBalls + (outcome.legal ? 1 : 0);
-    const innWickets = st.wickets + (outcome.wicket ? 1 : 0);
-    const innRuns = st.runs + outcome.runsBat + outcome.extras;
-
-    if (innings === 1 && (innLegal >= maxLegalBalls || innWickets >= MAX_WICKETS)) {
-      const target = innRuns + 1;
-      await Match.updateOne(
-        { _id: this.matchId },
-        { $set: { currentInnings: 2, target } }
-      );
-      matchEvents.emit('inningsEnd', {
-        matchId: this.matchId,
-        innings: 1,
-        cycle,
-        cycleId,
-        target,
-        balls: allCycleBalls
+        over: st.over,
+        ballInOver: st.ballInOver,
+        legal: outcome.legal,
+        batter: st.striker,
+        nonStriker: st.nonStriker,
+        bowler: st.bowler,
+        runsBat: outcome.runsBat,
+        extras: outcome.extras,
+        extraType: outcome.extraType,
+        wicket: outcome.wicket,
+        wicketKind,
+        dismissed
       });
-    } else if (
-      innings === 2 &&
-      ((match.target !== null && innRuns >= match.target) ||
-        innLegal >= maxLegalBalls ||
-        innWickets >= MAX_WICKETS)
-    ) {
-      let resultText = 'Match tied';
-      if (match.target !== null && innRuns >= match.target) {
-        resultText = `${battingTeam} won by ${MAX_WICKETS - innWickets} wicket(s)`;
-      } else if (match.target !== null && innRuns < match.target - 1) {
-        resultText = `${bowlingTeam} won by ${match.target - 1 - innRuns} run(s)`;
+      dbRoundTrips += 2; // Match.$inc + Ball.create
+      const dbWriteMs = hrMs(dbWriteStartNs);
+
+      // Guard against an external writer advancing lastSeq behind our cached state.
+      let allCycleBalls;
+      if (cacheHit && prevLastSeq !== null && ball.seq !== prevLastSeq + 1) {
+        logger.warn('Simulator detected external seq jump; reloading cycle state from MongoDB', {
+          matchId: this.matchId,
+          expectedSeq: prevLastSeq + 1,
+          actualSeq: ball.seq
+        });
+        const reloaded = await this.#loadStateFromDb();
+        dbRoundTrips += 2;
+        state = reloaded;
+        if (this.isLeader) this.cachedState = reloaded;
+        match = reloaded.match;
+        allCycleBalls = reloaded.cycleBalls;
+      } else {
+        state.cycleBalls.push(ball);
+        match.lastSeq = ball.seq;
+        allCycleBalls = state.cycleBalls;
       }
 
-      await Match.updateOne(
-        { _id: this.matchId },
-        { $set: { status: 'completed', resultText } }
-      );
-      matchEvents.emit('inningsEnd', {
-        matchId: this.matchId,
-        innings: 2,
-        cycle,
-        cycleId,
-        resultText,
-        balls: allCycleBalls
+      const scorecardStartNs = process.hrtime.bigint();
+      const scorecard = computeScorecard(allCycleBalls, {
+        target: match.target,
+        oversLimit
       });
-    }
+      const scorecardMs = hrMs(scorecardStartNs);
 
-    const postEmitMs = hrMs(postEmitStartNs);
-    const totalMs = hrMs(totalStartNs);
-    if (process.env.NODE_ENV !== 'test' && (totalMs >= 500 || broadcastMs >= 50 || ball.seq % 10 === 0)) {
-      const level = totalMs >= 1000 || broadcastMs >= 100 ? 'warn' : 'info';
-      logger[level]('ball_timing', {
+      // 2. Broadcast immediately via EventEmitter (nothing slow sits before broadcast!).
+      const broadcastStartNs = process.hrtime.bigint();
+      const serverTs = Date.now();
+      matchEvents.emit('ball', {
         matchId: this.matchId,
-        seq: ball.seq,
-        cycleBalls: cycleBalls.length,
-        dbReadMs,
-        lockMs,
-        dbWriteMs,
-        scorecardMs,
-        broadcastMs,
-        postEmitMs,
-        totalMs
+        ball,
+        scorecard,
+        serverTs
       });
-    }
+      const broadcastMs = hrMs(broadcastStartNs);
 
-    return ball;
+      // 3. Advance innings / match lifecycle after broadcast.
+      const postEmitStartNs = process.hrtime.bigint();
+      if (outcome.legal && st.ballInOver === 6) {
+        await markOverCompleted({
+          matchId: this.matchId,
+          cycleId,
+          innings,
+          over: st.over
+        }).catch(() => {});
+        dbRoundTrips += 1;
+      }
+      const innLegal = st.legalBalls + (outcome.legal ? 1 : 0);
+      const innWickets = st.wickets + (outcome.wicket ? 1 : 0);
+      const innRuns = st.runs + outcome.runsBat + outcome.extras;
+
+      if (innings === 1 && (innLegal >= maxLegalBalls || innWickets >= MAX_WICKETS)) {
+        const target = innRuns + 1;
+        await Match.updateOne(
+          { _id: this.matchId },
+          { $set: { currentInnings: 2, target } }
+        );
+        dbRoundTrips += 1;
+        match.currentInnings = 2;
+        match.target = target;
+        matchEvents.emit('inningsEnd', {
+          matchId: this.matchId,
+          innings: 1,
+          cycle,
+          cycleId,
+          target,
+          balls: [...allCycleBalls]
+        });
+      } else if (
+        innings === 2 &&
+        ((match.target !== null && innRuns >= match.target) ||
+          innLegal >= maxLegalBalls ||
+          innWickets >= MAX_WICKETS)
+      ) {
+        let resultText = 'Match tied';
+        if (match.target !== null && innRuns >= match.target) {
+          resultText = `${battingTeam} won by ${MAX_WICKETS - innWickets} wicket(s)`;
+        } else if (match.target !== null && innRuns < match.target - 1) {
+          resultText = `${bowlingTeam} won by ${match.target - 1 - innRuns} run(s)`;
+        }
+
+        await Match.updateOne(
+          { _id: this.matchId },
+          { $set: { status: 'completed', resultText } }
+        );
+        dbRoundTrips += 1;
+        match.status = 'completed';
+        match.resultText = resultText;
+        matchEvents.emit('inningsEnd', {
+          matchId: this.matchId,
+          innings: 2,
+          cycle,
+          cycleId,
+          resultText,
+          balls: [...allCycleBalls]
+        });
+      }
+
+      const postEmitMs = hrMs(postEmitStartNs);
+      const totalMs = hrMs(totalStartNs);
+      if (process.env.NODE_ENV !== 'test' && (totalMs >= 500 || broadcastMs >= 50 || ball.seq % 10 === 0)) {
+        const level = totalMs >= 1000 || broadcastMs >= 100 ? 'warn' : 'info';
+        logger[level]('ball_timing', {
+          matchId: this.matchId,
+          seq: ball.seq,
+          cycleBalls: allCycleBalls.length,
+          cacheHit,
+          dbRoundTrips,
+          dbReadMs,
+          lockMs,
+          dbWriteMs,
+          scorecardMs,
+          broadcastMs,
+          postEmitMs,
+          totalMs
+        });
+      }
+
+      return ball;
+    } catch (err) {
+      // Any read/lock/write failure invalidates the cache so the next tick reloads from MongoDB.
+      this.invalidateState();
+      throw err;
+    }
   }
 }
 

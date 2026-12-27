@@ -2,7 +2,7 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { getConfig, resetConfigCache } from '../src/config.js';
 import { connectDb, disconnectDb } from '../src/db/connect.js';
@@ -761,5 +761,116 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
     expect(afterNewBall.cacheHit).toBe(false);
     expect(afterNewBall.balls.length).toBe(total + 1);
     expect(afterNewBall.balls[total].seq).toBe(total + 1);
+  });
+
+  it('simulator leader caches match/balls/lockedOvers and reloads on leadership change, new cycle, seq jump, or write error', async () => {
+    const simMatchId = 'sim-cache-test';
+    await Match.create({
+      _id: simMatchId,
+      title: 'Sim Cache Test',
+      teams: {
+        teamA: 'Alpha', teamB: 'Beta', teamAShort: 'A', teamBShort: 'B', innings1Team: 'Alpha', innings2Team: 'Beta'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: 0,
+      cycle: 1,
+      cycleId: 'sim-cache-cycle-1',
+      currentInnings: 1
+    });
+
+    const deterministicRng = () => 0.1; // always legal dot ball (runsBat=0, legal=true, wicket=false)
+    const sim = new MatchSimulator({ matchId: simMatchId, intervalMs: 5000, rng: deterministicRng });
+    sim.setLeader(true);
+
+    const findByIdSpy = vi.spyOn(Match, 'findById');
+    const ballFindSpy = vi.spyOn(Ball, 'find');
+    const matchUpdateSpy = vi.spyOn(Match, 'findOneAndUpdate');
+    const ballCreateSpy = vi.spyOn(Ball, 'create');
+
+    try {
+      // Ball 1 (cold startup): loads Match + Balls (2 reads), locks over, increments seq, inserts ball.
+      const b1 = await sim.step();
+      expect(b1.seq).toBe(1);
+      expect(findByIdSpy).toHaveBeenCalledTimes(1);
+      expect(ballFindSpy).toHaveBeenCalledTimes(1);
+      expect(sim.cachedState.cycleBalls.length).toBe(1);
+
+      findByIdSpy.mockClear();
+      ballFindSpy.mockClear();
+      matchUpdateSpy.mockClear();
+      ballCreateSpy.mockClear();
+
+      // Ball 2 (same over, warm leader cache): ZERO Match.findById, ZERO Ball.find! Only $inc + Ball.create.
+      const b2 = await sim.step();
+      expect(b2.seq).toBe(2);
+      expect(findByIdSpy).toHaveBeenCalledTimes(0);
+      expect(ballFindSpy).toHaveBeenCalledTimes(0);
+      expect(matchUpdateSpy).toHaveBeenCalledTimes(1);
+      expect(ballCreateSpy).toHaveBeenCalledTimes(1);
+      expect(sim.cachedState.cycleBalls.map((b) => b.seq)).toEqual([1, 2]);
+
+      // Leadership change invalidates cache so next step reloads from DB.
+      sim.setLeader(false);
+      expect(sim.cachedState).toBeNull();
+      sim.setLeader(true);
+      const b3 = await sim.step();
+      expect(b3.seq).toBe(3);
+      expect(findByIdSpy).toHaveBeenCalledTimes(1);
+      expect(ballFindSpy).toHaveBeenCalledTimes(1);
+
+      // Write error invalidates cache so next step reloads cleanly from DB.
+      ballCreateSpy.mockRejectedValueOnce(new Error('Simulated transient write error'));
+      ballCreateSpy.mockRejectedValueOnce(new Error('Simulated transient write error'));
+      ballCreateSpy.mockRejectedValueOnce(new Error('Simulated transient write error'));
+      await expect(sim.step()).rejects.toThrow('Simulated transient write error');
+      expect(sim.cachedState).toBeNull();
+
+      findByIdSpy.mockClear();
+      ballFindSpy.mockClear();
+      const bRecovered = await sim.step();
+      expect(bRecovered.seq).toBeGreaterThan(3);
+      expect(findByIdSpy).toHaveBeenCalledTimes(1);
+      expect(ballFindSpy).toHaveBeenCalledTimes(1);
+
+      // External seq jump triggers automatic reload without silent state drift.
+      const external = await appendBallAtomic(simMatchId, {
+        cycle: 1,
+        cycleId: 'sim-cache-cycle-1',
+        innings: 1,
+        over: 0,
+        ballInOver: 5,
+        legal: true,
+        batter: 'Aarav',
+        bowler: 'Sandeep',
+        runsBat: 4,
+        extras: 0,
+        extraType: null,
+        wicket: false
+      });
+      findByIdSpy.mockClear();
+      ballFindSpy.mockClear();
+      const bAfterExternal = await sim.step();
+      expect(bAfterExternal.seq).toBe(external.seq + 1);
+      expect(findByIdSpy).toHaveBeenCalledTimes(1);
+      expect(ballFindSpy).toHaveBeenCalledTimes(1);
+      expect(sim.cachedState.cycleBalls.some((b) => b.seq === external.seq)).toBe(true);
+
+      // New cycle resets cached cycleBalls and lockedOvers cleanly while keeping seq increasing.
+      const restarted = await sim.restartCycle();
+      expect(restarted.cycle).toBe(2);
+      expect(sim.cachedState.cycle).toBe(2);
+      expect(sim.cachedState.cycleBalls).toEqual([]);
+      expect(sim.cachedState.lockedOvers.size).toBe(0);
+
+      const bNextCycle = await sim.step();
+      expect(bNextCycle.cycle).toBe(2);
+      expect(bNextCycle.seq).toBe(bAfterExternal.seq + 1);
+    } finally {
+      findByIdSpy.mockRestore();
+      ballFindSpy.mockRestore();
+      matchUpdateSpy.mockRestore();
+      ballCreateSpy.mockRestore();
+    }
   });
 });

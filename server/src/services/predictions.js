@@ -33,16 +33,19 @@ export async function lockOverForBall({
   const key = { matchId, cycleId, innings, over };
   const deadline = Date.now() + maxWaitMs;
 
-  while (true) {
-    // Already locked or completed — fast path (monotonic, never reopens).
-    const existing = await OverLock.findOne(key)
-      .select('status inFlightPredictions updatedAt')
-      .lean();
-    if (existing && (existing.status === 'locked' || existing.status === 'completed')) {
-      return existing;
+  for (let attempt = 0; ; attempt++) {
+    // On attempt > 0 (or after E11000), check whether the over is already locked/completed.
+    if (attempt > 0) {
+      const existing = await OverLock.findOne(key)
+        .select('status inFlightPredictions updatedAt')
+        .lean();
+      if (existing && (existing.status === 'locked' || existing.status === 'completed')) {
+        return existing;
+      }
     }
 
-    // Attempt atomic transition: open + 0 in-flight + no active tokens -> locked (or upsert new locked doc).
+    // Attempt atomic transition first: open + 0 in-flight + no active tokens -> locked
+    // (or upsert a brand-new locked doc in a single DB round trip).
     try {
       const locked = await OverLock.findOneAndUpdate(
         { ...key, status: 'open', inFlightPredictions: 0, 'activeTokens.0': { $exists: false } },
@@ -52,6 +55,14 @@ export async function lockOverForBall({
       return locked;
     } catch (err) {
       if (!isDuplicateKeyError(err)) throw err;
+    }
+
+    // Check monotonic fast path right after duplicate key before stale recovery.
+    const existing = await OverLock.findOne(key)
+      .select('status inFlightPredictions updatedAt')
+      .lean();
+    if (existing && (existing.status === 'locked' || existing.status === 'completed')) {
+      return existing;
     }
 
     // Recover from a crashed writer whose in-flight reservation exceeded staleLockMs.
