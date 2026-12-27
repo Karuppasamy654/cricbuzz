@@ -337,11 +337,12 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 
 | Verification Suite | Verified Result | Notes |
 | --- | --- | --- |
-| **Backend tests (Vitest + Supertest)** | **116 / 116 passed, 1 skipped** (12 files) | Local run: `116` passed, `1` skipped (`redis.integration.test.js` requires a live Redis daemon; ran in GitHub Actions CI on prior commit `b662fd0`). Covers auth/RBAC, SPA fallback (temp fixture + missing-build `404`), shared `createRateLimiter` & `createFailureLimiter` fail-closed `503` (including `POST /api/auth/login`), `OverLock` lease-token serialization & non-bypass timeout, durable replay + `staleCursor`/`replay_gap`, predictions race, chat/moderation, 33 AI/Ask tests, Push SSRF/auth/ownership, outage tests. |
-| **Frontend tests (Vitest + RTL)** | **17 / 17 passed** (2 files) | `useMatchSocket` reconnect/de-dupe, live WS `scorecard` (no per-ball polling), Reconnect Lab, slim ball handling, cycle rollover, `replay_gap` / REST `staleCursor` alert banner, wicket hero animation guard, Feed/Predict/Chat/Ask components. |
-| **Production Vite build** | **Passed** (`4.81s`) | `dist/assets/index-BxZTNCWl.js` (`213.59 kB`, gzip `68.41 kB`), `index-FmVctFrz.css` (`24.18 kB`, gzip `5.78 kB`). |
-| **Local ephemeral smoke test** | **13 / 13 passed** | Verified against local `server/src/index.js` + `mongodb-memory-server` (`8.2.6`) on this working tree. |
-| **Render production smoke test** | **13 / 13 passed** | Verified against `https://krikbuzz-live-h10t.onrender.com` (prior deploy). |
+| **Backend tests (Vitest + Supertest)** | **117 / 117 passed, 1 skipped** (12 files) | Local run: `117` passed, `1` skipped (`redis.integration.test.js` needs a live Redis daemon; runs in GitHub Actions CI with `redis:7-alpine`, verified green on `b662fd0`). Includes new background commentary batching + per-ball validation + `429` cooldown tests (`ai.test.js`: `34/34`), SPA fallback, fail-closed `503` rate limiters, `OverLock` lease tokens, durable replay + `replay_gap`, predictions race, chat/moderation, Push SSRF/auth/ownership, outage tests. |
+| **Frontend tests (Vitest + RTL)** | **22 / 22 passed** (2 files) | Includes new stadium Live screen, `MASSIVE SIX!` animation guard, chase line, `Model estimate`, `Illustrative`, slim sticky score bar, collapsed Innings 1 summary in innings 2, and `LeaderboardTab` top-3 podium + `You` highlight. |
+| **Production Vite build** | **Passed** (`1.64s`) | `dist/assets/index-DXsXm9et.js` (`227.38 kB`, gzip `72.74 kB`), `index-tyANis29.css` (`42.94 kB`, gzip `9.36 kB`). |
+| **Local 50-client WS load test (`--since latest`, Gemini off)** | **50 / 50 passed** | Local loopback (`127.0.0.1:4000`, RTT `2 ms`): `10` reconnects recovering `9` balls, `0` missed / `0` dupes / `0` out-of-order, LIVE `p50=3 ms` / `p95=10 ms` / `p99=39 ms` / `max=66 ms` (`±1 ms`), fan-out spread `p50=5 ms` / `max=50 ms`. |
+| **Local ephemeral smoke test** | **13 / 13 passed** | Verified against local `server/src/index.js` + `mongodb-memory-server` (`8.2.6`). |
+| **Render production health ping (latest check)** | **Timeout / closed** | `https://krikbuzz-live-h10t.onrender.com/api/health` returned `connection closed unexpectedly` (likely Render Free sleeping/cold-starting; last live Render smoke `13/13` was on prior deploy). |
 | **Fly.io WAN load test (`--since latest`)** | **50 / 50 passed** | Prior deploy (`fabf70f`): `250` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `295 ms` / p95 `771 ms` / max `1,463 ms`. |
 | **Fly.io WAN load test (`--since 0`)** | **50 / 50 passed** | Prior deploy (`fabf70f`): `16,135` initial replay balls, `0` gaps/dupes/OOO/errors, LIVE p50 `302 ms` / p95 `5,682 ms` / max `9,695 ms`. |
 | **Secret scan** | **0 real secrets** | Full git history scanned; only `.env.example` placeholder matched. |
@@ -365,7 +366,7 @@ node scripts/loadtest.js --url wss://krikbuzz-live-karuppasamy.fly.dev --matchId
 ### Where AI Assisted During Development
 - Scaffolding MERN project layout, Mongoose schemas/indexes, Express middleware, and Docker/Fly/Render configs.
 - Implementing the pure `computeScorecard(balls)` engine, `MatchSimulator`, batched WS replay handoff, `cycleId` isolation, rate-limiting/moderation pipeline, grounded Ask-the-Match validator, commentary queue, and React 18 PWA components.
-- Writing Vitest/Supertest/Testing-Library test suites (**107 backend + 16 frontend = 123 total**) and `scripts/loadtest.js` with RTT clock-skew calibration and `p50`/`p95`/`p99`/`max` reporting.
+- Writing Vitest/Supertest/Testing-Library test suites (**117 backend passed / 1 skipped local + 22 frontend passed**) and `scripts/loadtest.js` with RTT clock-skew calibration and `p50`/`p95`/`p99`/`max` reporting.
 - Drafting documentation (`README.md`, `ARCHITECTURE.md`, `docs/*.md`, GitHub Actions CI workflow).
 
 ### Verified & Owned by Me
