@@ -6,7 +6,7 @@ Concise slide structure for a 5–7 minute technical pitch. Every metric matches
 
 ## Slide 1 — Krikbuzz Live
 - **Tagline:** Real-time cricket match centre with gap-free WebSocket replay, race-safe predictions, and fact-grounded AI.
-- **Links:** Live Demo `https://krikbuzz-live-h10t.onrender.com` · GitHub `https://github.com/Arun07-hacker/KrickBuzz`
+- **Links:** Live Demo `https://krikbuzz-live-h10t.onrender.com` · GitHub `https://github.com/Karuppasamy654/cricbuzz`
 - **Suggested visual:** Clean title card showing the live mobile scoreboard screenshot alongside the "Live" connection badge.
 - **Speaker notes:** Introduce yourself and the problem in one sentence: watching cricket on mobile networks shouldn't mean missed balls, stale scores, or hallucinated AI answers.
 

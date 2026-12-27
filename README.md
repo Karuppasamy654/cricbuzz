@@ -3,7 +3,7 @@
 > Real-time cricket match centre with gap-free WebSocket replay, race-safe over predictions, moderated fan chat, and fact-grounded AI match Q&A.
 
 - **Live Production URL (Render Free):** https://krikbuzz-live-h10t.onrender.com
-- **GitHub Repository:** https://github.com/Arun07-hacker/KrickBuzz
+- **GitHub Repository:** https://github.com/Karuppasamy654/cricbuzz
 - **Secondary Deployment (Fly.io trial, 5m limit):** https://krikbuzz-live-karuppasamy.fly.dev
 - **Documentation:** [Technical Architecture](docs/ARCHITECTURE.md) · [Architecture (Root)](ARCHITECTURE.md) · [Load Tests](docs/LOADTEST.md) · [Security Review](docs/SECURITY.md) · [Presentation](docs/PRESENTATION.md) · [Demo Script](docs/DEMO_SCRIPT.md) · [Judge Q&A](docs/JUDGE_QA.md) · [Submission Copy](docs/SUBMISSION.md) · [Evidence Checklist](docs/SUBMISSION_EVIDENCE.md)
 

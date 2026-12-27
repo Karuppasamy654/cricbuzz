@@ -47,7 +47,7 @@ Node.js 20 · Express.js (ESM) · `ws` · MongoDB Atlas M0 / Mongoose · React 1
 https://krikbuzz-live-h10t.onrender.com
 
 ### J. GitHub Repository URL
-https://github.com/Arun07-hacker/KrickBuzz
+https://github.com/Karuppasamy654/cricbuzz
 
 ### K. Testing Evidence
 - **Automated suite:** `102 / 102` passed (`88` backend + `14` frontend), Vite build passed (`3.83s`).
@@ -75,7 +75,7 @@ Built **Krikbuzz Live** — a real-time MERN cricket match centre engineered for
 Tested at 102/102 automated tests, 13/13 live smoke checks, and 50/50 WAN WebSocket clients (zero gaps or duplicates!).
 
 Live: https://krikbuzz-live-h10t.onrender.com  
-Code: https://github.com/Arun07-hacker/KrickBuzz
+Code: https://github.com/Karuppasamy654/cricbuzz
 
 ### O. Portal-Ready Project Description
 Krikbuzz Live is a production-deployed, single-process MERN cricket match centre designed to stay reliable under real-time disconnects, concurrent requests, and AI API failures. It pairs an always-live T20 simulator with atomic MongoDB sequence allocation (`$inc` + startup `reconcileLastSeq`) and a buffering-first WebSocket hub offering live-only defaults or batched `since=<n>` replay with drain-wait backpressure. Interactive modules include `cycleId`-isolated over predictions with idempotent scoring and live leaderboard updates, rate-limited fan chat with 3-stage fail-open moderation, multilingual commentary templates, and public "Ask the Match" Q&A guarded by prompt-injection filters and strict numerical fact validation. Verified with 102/102 automated tests, 13/13 Render smoke checks, and 50-client WAN load tests achieving 0 gaps, 0 duplicates, and 0 out-of-order deliveries.
