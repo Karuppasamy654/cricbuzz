@@ -12,6 +12,36 @@ export const MAX_BALLS_LIMIT = 5000;
 // Retain current cycle + 2 previous cycles (~800 balls total for T20 demo).
 export const DEMO_RETENTION_CYCLES = 3;
 
+// Tiny per-match cache keyed by lastSeq + commentary timestamp (<= 5s TTL) so
+// repeated GET /balls?since=0 calls avoid re-transferring ~640 KB from Atlas M0
+// on every request while remaining strictly fresh to the latest committed ball.
+const BALLS_CACHE_TTL_MS = 5_000;
+const ballsReplayCache = new Map(); // matchId -> { lastSeq, earliestSeq, balls, cachedAt, jsonStr, gzipBuf }
+
+export function invalidateBallsCache(matchId) {
+  if (matchId) ballsReplayCache.delete(matchId);
+  else ballsReplayCache.clear();
+}
+
+export function getCachedBallsEntry(matchId, lastSeq) {
+  const entry = ballsReplayCache.get(matchId);
+  if (!entry) return null;
+  if (entry.lastSeq !== lastSeq) return null;
+  if (Date.now() - entry.cachedAt > BALLS_CACHE_TTL_MS) {
+    ballsReplayCache.delete(matchId);
+    return null;
+  }
+  return entry;
+}
+
+export function setCachedBallsEntry(matchId, entry) {
+  if (ballsReplayCache.size >= 8 && !ballsReplayCache.has(matchId)) {
+    const oldestKey = ballsReplayCache.keys().next().value;
+    if (oldestKey !== undefined) ballsReplayCache.delete(oldestKey);
+  }
+  ballsReplayCache.set(matchId, { ...entry, cachedAt: Date.now() });
+}
+
 /**
  * Formats a persisted Ball lean document into a slim API / WS payload.
  * Omits nullable fields (`nonStriker`, `extraType`, `wicketKind`, `dismissed`)
@@ -431,6 +461,7 @@ export async function pruneOldCycles(
   const deletedOverResults = overRes.deletedCount || 0;
 
   if (deletedBalls > 0 || deletedOverResults > 0) {
+    invalidateBallsCache(matchId);
     logger.info('Pruned old demo match cycles', {
       matchId,
       minCycleToKeep,
@@ -473,21 +504,78 @@ export async function getBallsSince(matchId, since = 0, limit = MAX_BALLS_LIMIT)
 /**
  * Returns balls after `since` along with stale-cursor / truncation metadata so
  * clients never mistake a partial replay (after archival/pruning) for complete.
+ *
+ * Performance:
+ * - Parallelizes match existence check (`_id` + `lastSeq`) with the ball query
+ *   instead of running them sequentially.
+ * - Skips the redundant `getEarliestBallSeq` round-trip when `since === 0` and
+ *   at least one ball is returned (`balls[0].seq` is already the earliest).
+ * - Serves hot `lastSeq`-matching requests from a bounded 5s per-match cache
+ *   (invalidated immediately whenever `lastSeq` advances or cycles prune).
  */
 export async function getBallsReplayInfo(matchId, since = 0, limit = MAX_BALLS_LIMIT) {
-  await getMatchOrThrow(matchId);
   const safeLimit = Math.max(1, Math.min(MAX_BALLS_LIMIT, Math.floor(limit)));
-  const [earliestSeq, balls] = await Promise.all([
-    getEarliestBallSeq(matchId),
-    getBallsBatchSince(matchId, since, safeLimit)
-  ]);
+
+  // Fast path: validate match existence & exact latest seq with one tiny _id lookup,
+  // then serve straight from the complete cached ball array when lastSeq matches.
+  const matchMeta = await Match.findById(matchId).select('_id lastSeq').lean();
+  if (!matchMeta) {
+    throw new AppError(404, `Match "${matchId}" not found`, { code: 'MATCH_NOT_FOUND' });
+  }
+
+  const cached = getCachedBallsEntry(matchId, matchMeta.lastSeq);
+  if (cached && cached.isComplete) {
+    const balls =
+      since === 0 && safeLimit >= cached.balls.length
+        ? cached.balls
+        : cached.balls.filter((b) => b.seq > since).slice(0, safeLimit);
+    const earliestSeq = cached.earliestSeq;
+    const staleCursor =
+      earliestSeq !== null && since >= 0 && earliestSeq > since + 1;
+    return {
+      balls,
+      earliestAvailableSeq: earliestSeq,
+      staleCursor,
+      replayComplete: !staleCursor,
+      cacheHit: true,
+      lastSeq: matchMeta.lastSeq,
+      cacheEntry: since === 0 && safeLimit === MAX_BALLS_LIMIT ? cached : null
+    };
+  }
+
+  // Cold path: avoid the extra getEarliestBallSeq DB query whenever since === 0.
+  let earliestSeq;
+  let balls;
+  if (since === 0) {
+    balls = await getBallsBatchSince(matchId, 0, safeLimit);
+    earliestSeq = balls.length > 0 ? balls[0].seq : null;
+    if (safeLimit === MAX_BALLS_LIMIT && balls.length < MAX_BALLS_LIMIT) {
+      setCachedBallsEntry(matchId, {
+        lastSeq: matchMeta.lastSeq,
+        earliestSeq,
+        balls,
+        isComplete: true,
+        jsonStr: null,
+        gzipBuf: null
+      });
+    }
+  } else {
+    [earliestSeq, balls] = await Promise.all([
+      getEarliestBallSeq(matchId),
+      getBallsBatchSince(matchId, since, safeLimit)
+    ]);
+  }
+
   const staleCursor =
     earliestSeq !== null && since >= 0 && earliestSeq > since + 1;
   return {
     balls,
     earliestAvailableSeq: earliestSeq,
     staleCursor,
-    replayComplete: !staleCursor
+    replayComplete: !staleCursor,
+    cacheHit: false,
+    lastSeq: matchMeta.lastSeq,
+    cacheEntry: since === 0 && safeLimit === MAX_BALLS_LIMIT ? ballsReplayCache.get(matchId) || null : null
   };
 }
 

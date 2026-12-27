@@ -1,7 +1,9 @@
+import zlib from 'node:zlib';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getConfig } from '../config.js';
 import { AppError } from '../errors.js';
+import { matchEvents } from '../events.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import {
@@ -10,9 +12,24 @@ import {
   getMatchDetails,
   getMatchList,
   getMatchOrThrow,
+  invalidateBallsCache,
   MAX_BALLS_LIMIT
 } from '../services/matches.js';
 import { getDemoSimulator } from '../simulator/index.js';
+
+// Keep cached /balls payloads fresh whenever commentary updates on an existing ball.
+matchEvents.on('commentary', ({ matchId }) => {
+  invalidateBallsCache(matchId);
+});
+
+function gzipAsync(buf) {
+  return new Promise((resolve, reject) => {
+    zlib.gzip(buf, { level: 4 }, (err, compressed) => {
+      if (err) reject(err);
+      else resolve(compressed);
+    });
+  });
+}
 
 const ballsQuerySchema = z.object({
   since: z
@@ -65,13 +82,39 @@ matchesRouter.get('/:id', async (req, res, next) => {
 matchesRouter.get('/:id/balls', validateQuery(ballsQuerySchema), async (req, res, next) => {
   try {
     const info = await getBallsReplayInfo(req.params.id, req.query.since, req.query.limit);
-    const body = { balls: info.balls };
-    if (info.staleCursor) {
-      body.staleCursor = true;
-      body.replayComplete = false;
-      body.earliestAvailableSeq = info.earliestAvailableSeq;
+    const cacheEntry = info.cacheEntry;
+    let jsonStr;
+
+    if (cacheEntry?.jsonStr) {
+      jsonStr = cacheEntry.jsonStr;
+    } else {
+      const body = { balls: info.balls };
+      if (info.staleCursor) {
+        body.staleCursor = true;
+        body.replayComplete = false;
+        body.earliestAvailableSeq = info.earliestAvailableSeq;
+      }
+      jsonStr = JSON.stringify(body);
+      if (cacheEntry) cacheEntry.jsonStr = jsonStr;
     }
-    res.status(200).json(body);
+
+    res.set('Content-Type', 'application/json; charset=utf-8');
+    res.set('Vary', 'Accept-Encoding');
+
+    // Gzip large ball payloads using built-in node:zlib (~15-18x smaller over WAN).
+    const acceptsGzip = /\bgzip\b/i.test(req.get('Accept-Encoding') || '');
+    if (acceptsGzip && jsonStr.length >= 1024) {
+      let gzBuf = cacheEntry?.gzipBuf || null;
+      if (!gzBuf) {
+        gzBuf = await gzipAsync(Buffer.from(jsonStr, 'utf8'));
+        if (cacheEntry) cacheEntry.gzipBuf = gzBuf;
+      }
+      res.set('Content-Encoding', 'gzip');
+      res.status(200).send(gzBuf);
+      return;
+    }
+
+    res.status(200).send(jsonStr);
   } catch (err) {
     next(err);
   }

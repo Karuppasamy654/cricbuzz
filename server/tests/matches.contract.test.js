@@ -1,3 +1,5 @@
+import http from 'node:http';
+import zlib from 'node:zlib';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -12,6 +14,8 @@ import {
   CLASSIC_MATCH_ID,
   DEMO_MATCH_ID,
   DEMO_RETENTION_CYCLES,
+  getBallsReplayInfo,
+  invalidateBallsCache,
   MAX_BALLS_LIMIT,
   pruneOldCycles,
   reconcileLastSeq,
@@ -631,5 +635,131 @@ describe('Matches, balls, simulator & atomic seq contract (Phase 2)', () => {
     expect(exactRes.status).toBe(200);
     expect(exactRes.body.staleCursor).toBeUndefined();
     expect(exactRes.body.balls.map((b) => b.seq)).toEqual([10, 11, 12]);
+  });
+
+  it('gzips large /balls responses identically and invalidates cache on new ball or commentary', async () => {
+    const gzMatchId = 'gzip-cache-test';
+    const total = 800;
+    await Match.create({
+      _id: gzMatchId,
+      title: 'Gzip Cache Test',
+      teams: {
+        teamA: 'A', teamB: 'B', teamAShort: 'A', teamBShort: 'B', innings1Team: 'A', innings2Team: 'B'
+      },
+      status: 'live',
+      format: 20,
+      lastSeq: total,
+      cycle: 1,
+      currentInnings: 1
+    });
+    await Ball.insertMany(
+      Array.from({ length: total }, (_, i) => ({
+        matchId: gzMatchId,
+        seq: i + 1,
+        cycle: 1,
+        innings: 1,
+        over: Math.floor(i / 6),
+        ballInOver: (i % 6) + 1,
+        legal: true,
+        batter: 'Aarav Kulkarni',
+        bowler: 'Sandeep Murthy',
+        runsBat: i % 5,
+        extras: 0,
+        extraType: null,
+        wicket: false,
+        commentary: { en: `Ball ${i + 1} driven cleanly into the gap.` }
+      })),
+      { ordered: true }
+    );
+
+    invalidateBallsCache(gzMatchId);
+
+    // Cold vs warm cache check via service metadata.
+    const cold = await getBallsReplayInfo(gzMatchId, 0, MAX_BALLS_LIMIT);
+    expect(cold.cacheHit).toBe(false);
+    expect(cold.balls.length).toBe(total);
+
+    const warm = await getBallsReplayInfo(gzMatchId, 0, MAX_BALLS_LIMIT);
+    expect(warm.cacheHit).toBe(true);
+    expect(warm.balls.length).toBe(total);
+
+    const warmSlice = await getBallsReplayInfo(gzMatchId, 795, MAX_BALLS_LIMIT);
+    expect(warmSlice.cacheHit).toBe(true);
+    expect(warmSlice.balls.map((b) => b.seq)).toEqual([796, 797, 798, 799, 800]);
+
+    // Real HTTP check to inspect raw compressed bytes without supertest auto-gunzipping.
+    const server = await new Promise((resolve) => {
+      const s = http.createServer(app);
+      s.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const rawGet = (headers = {}) =>
+      new Promise((resolve, reject) => {
+        const { port } = server.address();
+        const req = http.get(
+          { hostname: '127.0.0.1', port, path: `/api/matches/${gzMatchId}/balls?since=0`, headers },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+          }
+        );
+        req.on('error', reject);
+      });
+
+    try {
+      const plain = await rawGet({ 'Accept-Encoding': 'identity' });
+      const t0 = performance.now();
+      const gz = await rawGet({ 'Accept-Encoding': 'gzip' });
+      const gzColdMs = performance.now() - t0;
+      const t1 = performance.now();
+      const gzWarm = await rawGet({ 'Accept-Encoding': 'gzip' });
+      const gzWarmMs = performance.now() - t1;
+
+      expect(plain.status).toBe(200);
+      expect(plain.headers['content-encoding']).toBeUndefined();
+      expect(plain.headers.vary).toMatch(/Accept-Encoding/i);
+
+      expect(gz.status).toBe(200);
+      expect(gz.headers['content-encoding']).toBe('gzip');
+      expect(gz.headers['content-type']).toMatch(/application\/json/i);
+      expect(gz.headers.vary).toMatch(/Accept-Encoding/i);
+
+      const decompressed = zlib.gunzipSync(gz.buf);
+      expect(decompressed.toString('utf8')).toBe(plain.buf.toString('utf8'));
+      expect(gzWarm.buf.equals(gz.buf)).toBe(true);
+      expect(gz.buf.length).toBeLessThan(plain.buf.length / 5);
+
+      console.log(
+        `BENCHMARK /balls?since=0 (${total} balls): plain=${plain.buf.length}B gzip=${gz.buf.length}B (${(
+          plain.buf.length / gz.buf.length
+        ).toFixed(1)}x smaller) firstGzip=${gzColdMs.toFixed(1)}ms warmGzip=${gzWarmMs.toFixed(1)}ms`
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    // Commentary event immediately invalidates cached entry.
+    matchEvents.emit('commentary', { matchId: gzMatchId, seq: 1, lang: 'en', text: 'Updated', source: 'ai' });
+    const afterCommentary = await getBallsReplayInfo(gzMatchId, 0, MAX_BALLS_LIMIT);
+    expect(afterCommentary.cacheHit).toBe(false);
+
+    // New persisted ball advances lastSeq and immediately bypasses old cache.
+    await appendBallAtomic(gzMatchId, {
+      cycle: 1,
+      innings: 1,
+      over: 133,
+      ballInOver: 3,
+      legal: true,
+      batter: 'Aarav Kulkarni',
+      bowler: 'Sandeep Murthy',
+      runsBat: 6,
+      extras: 0,
+      extraType: null,
+      wicket: false
+    });
+    const afterNewBall = await getBallsReplayInfo(gzMatchId, 0, MAX_BALLS_LIMIT);
+    expect(afterNewBall.cacheHit).toBe(false);
+    expect(afterNewBall.balls.length).toBe(total + 1);
+    expect(afterNewBall.balls[total].seq).toBe(total + 1);
   });
 });
