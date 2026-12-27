@@ -14,6 +14,7 @@ export default function FeedTab({
   matchId,
   balls,
   summaries,
+  currentInnings = 1,
   loading,
   error,
   onRetry,
@@ -104,7 +105,7 @@ export default function FeedTab({
         </label>
       </div>
 
-      <SummaryCards summaries={summaries} />
+      <SummaryCards summaries={summaries} currentInnings={currentInnings} />
 
       {visibleBalls.length === 0 ? (
         <div className="empty-state">

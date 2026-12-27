@@ -23,17 +23,21 @@ export function buildInningsHighlights(inningsData, inningsNumber) {
   )[0];
   const biggestOver = [...(inningsData.overRuns || [])].sort((a, b) => b.runs - a.runs)[0];
 
+  const plural = (n, singular, pluralForm = `${singular}s`) =>
+    `${n} ${n === 1 ? singular : pluralForm}`;
+
   const h1 = topBatter
-    ? `Top scorer: ${topBatter.name} made ${topBatter.runs} runs off ${topBatter.balls} balls.`
+    ? `Top scorer: ${topBatter.name} made ${plural(topBatter.runs, 'run')} off ${plural(topBatter.balls, 'ball')}.`
     : `Innings ${inningsNumber} finished with ${inningsData.runs}/${inningsData.wickets}.`;
 
   const h2 = bestBowler
-    ? `Best bowling: ${bestBowler.name} took ${bestBowler.wickets} wicket(s) for ${bestBowler.runs} runs in ${bestBowler.overs} overs.`
-    : `Bowlers conceded ${inningsData.runs} runs in ${inningsData.overs} overs.`;
+    ? `Best bowling: ${bestBowler.name} took ${plural(bestBowler.wickets, 'wicket')} for ${plural(bestBowler.runs, 'run')} in ${bestBowler.overs} overs.`
+    : `Bowlers conceded ${plural(inningsData.runs, 'run')} in ${inningsData.overs} overs.`;
 
+  const boundarySentence = `Innings boundaries: ${plural(inningsData.fours, 'four')} and ${plural(inningsData.sixes, 'six', 'sixes')}.`;
   const h3 = biggestOver
-    ? `Biggest over: Over ${biggestOver.over + 1} went for ${biggestOver.runs} runs (${inningsData.fours} fours, ${inningsData.sixes} sixes total).`
-    : `Total boundaries: ${inningsData.fours} fours and ${inningsData.sixes} sixes.`;
+    ? `Biggest over: Over ${biggestOver.over + 1} went for ${plural(biggestOver.runs, 'run')}. ${boundarySentence}`
+    : boundarySentence;
 
   const highlights = [h1, h2, h3];
   const facts = {

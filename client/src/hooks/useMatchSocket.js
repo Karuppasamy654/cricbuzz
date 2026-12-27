@@ -36,7 +36,9 @@ export function useMatchSocket(
 ) {
   const [status, setStatus] = useState('reconnecting'); // 'connected' | 'reconnecting' | 'offline'
   const [lastSeq, setLastSeq] = useState(initialLastSeq);
+  const [lastLiveBallSeq, setLastLiveBallSeq] = useState(null);
   const [replayGap, setReplayGap] = useState(null);
+  const [recoveredNotice, setRecoveredNotice] = useState(null); // { count, at }
   const [offlineLab, setOfflineLab] = useState({
     active: false,
     remainingSec: 0,
@@ -77,13 +79,36 @@ export function useMatchSocket(
   const recoveryRef = useRef(null); // tracks active Reconnect Lab catch-up stats
   const mountedRef = useRef(false);
   const connectFnRef = useRef(null);
+  const wasDisconnectedRef = useRef(false);
+  const recoveryBurstActiveRef = useRef(false);
+  const wsOpenTsRef = useRef(0);
+  const pendingRecoveredCountRef = useRef(0);
+  const recoverySettleTimerRef = useRef(null);
+  const recoveryHideTimerRef = useRef(null);
+
+  const clearRecoveryTimers = useCallback(() => {
+    if (recoverySettleTimerRef.current) {
+      clearTimeout(recoverySettleTimerRef.current);
+      recoverySettleTimerRef.current = null;
+    }
+    if (recoveryHideTimerRef.current) {
+      clearTimeout(recoveryHideTimerRef.current);
+      recoveryHideTimerRef.current = null;
+    }
+  }, []);
 
   const resetTracking = useCallback((seq = 0) => {
     lastSeqRef.current = seq;
     seenSeqsRef.current = new Set();
     setLastSeq(seq);
+    setLastLiveBallSeq(null);
     setReplayGap(null);
-  }, []);
+    setRecoveredNotice(null);
+    wasDisconnectedRef.current = false;
+    recoveryBurstActiveRef.current = false;
+    pendingRecoveredCountRef.current = 0;
+    clearRecoveryTimers();
+  }, [clearRecoveryTimers]);
 
   const seedSeenSeqs = useCallback((seqs) => {
     let max = lastSeqRef.current;
@@ -138,7 +163,19 @@ export function useMatchSocket(
           return;
         }
         attemptRef.current = 0;
+        wsOpenTsRef.current = Date.now();
         setStatus('connected');
+
+        if (wasDisconnectedRef.current) {
+          wasDisconnectedRef.current = false;
+          recoveryBurstActiveRef.current = true;
+          pendingRecoveredCountRef.current = 0;
+          clearRecoveryTimers();
+          recoverySettleTimerRef.current = setTimeout(() => {
+            recoveryBurstActiveRef.current = false;
+            recoverySettleTimerRef.current = null;
+          }, 900);
+        }
       };
 
       ws.onmessage = (event) => {
@@ -166,6 +203,29 @@ export function useMatchSocket(
           if (seq > prevSeq) {
             lastSeqRef.current = seq;
             setLastSeq(seq);
+          }
+
+          // Track exact count of balls replayed after a real disconnect/reconnect.
+          const isReplayBall =
+            recoveryBurstActiveRef.current &&
+            (typeof msg.serverTs === 'number' ? msg.serverTs < wsOpenTsRef.current + 150 : true);
+
+          if (isReplayBall) {
+            pendingRecoveredCountRef.current += 1;
+            const totalRecovered = pendingRecoveredCountRef.current;
+            if (recoverySettleTimerRef.current) clearTimeout(recoverySettleTimerRef.current);
+            if (recoveryHideTimerRef.current) clearTimeout(recoveryHideTimerRef.current);
+            recoverySettleTimerRef.current = setTimeout(() => {
+              recoveryBurstActiveRef.current = false;
+              recoverySettleTimerRef.current = null;
+              setRecoveredNotice({ count: totalRecovered, at: Date.now() });
+              recoveryHideTimerRef.current = setTimeout(() => {
+                setRecoveredNotice(null);
+                recoveryHideTimerRef.current = null;
+              }, 6000);
+            }, 320);
+          } else {
+            setLastLiveBallSeq(seq);
           }
 
           if (recoveryRef.current) {
@@ -230,6 +290,9 @@ export function useMatchSocket(
       ws.onclose = () => {
         if (!mountedRef.current || wsRef.current !== ws) return;
         wsRef.current = null;
+        wasDisconnectedRef.current = true;
+        recoveryBurstActiveRef.current = false;
+        clearRecoveryTimers();
         if (pausedRef.current) {
           setStatus('offline');
           return;
@@ -271,6 +334,7 @@ export function useMatchSocket(
       mountedRef.current = false;
       connectFnRef.current = null;
       clearTimers();
+      clearRecoveryTimers();
       if (labTimerRef.current) clearTimeout(labTimerRef.current);
       if (labCountdownRef.current) clearInterval(labCountdownRef.current);
       window.removeEventListener('online', handleOnline);
@@ -286,6 +350,10 @@ export function useMatchSocket(
   const simulateOffline = useCallback((durationSec = 10) => {
     if (pausedRef.current) return;
     pausedRef.current = true;
+    wasDisconnectedRef.current = true;
+    recoveryBurstActiveRef.current = false;
+    setRecoveredNotice(null);
+    clearRecoveryTimers();
     const startSeq = lastSeqRef.current;
     recoveryRef.current = {
       disconnectedAtSeq: startSeq,
@@ -352,7 +420,9 @@ export function useMatchSocket(
   return {
     status,
     lastSeq,
+    lastLiveBallSeq,
     replayGap,
+    recoveredNotice,
     offlineLab,
     simulateOffline,
     manualReconnect,

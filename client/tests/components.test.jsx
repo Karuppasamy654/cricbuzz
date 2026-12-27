@@ -1013,4 +1013,231 @@ describe('Phase 7 React components', () => {
       global.WebSocket = origWS;
     }
   });
+
+  it('ScoreboardHeader shows chase line, Model estimate label, floodlight dimming, and Recovered N balls notice', () => {
+    const chaseMatch = {
+      id: 'demo',
+      status: 'live',
+      format: 20,
+      currentInnings: 2,
+      teams: { teamA: 'Western Mavericks', teamB: 'Southern Strikers', teamAShort: 'WM', teamBShort: 'SS', innings1Team: 'Western Mavericks', innings2Team: 'Southern Strikers' },
+      scorecard: {
+        innings: 2,
+        runs: 140,
+        wickets: 4,
+        legalBalls: 102,
+        overs: '17.0',
+        runRate: '8.24',
+        target: 165,
+        requiredRunRate: '8.33',
+        currentBatters: [{ name: 'Aarav', runs: 54, balls: 32 }],
+        currentBowler: 'Sandeep',
+        bowlers: [{ name: 'Sandeep', wickets: 2, runs: 28, overs: '3.0' }]
+      }
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ScoreboardHeader
+            matches={[chaseMatch]}
+            activeMatchId="demo"
+            onSelectMatch={() => {}}
+            match={chaseMatch}
+            recentBalls={[{ seq: 10, over: 16, ballInOver: 6, runsBat: 4, extras: 0 }]}
+            wsStatus="reconnecting"
+            online={true}
+            recoveredNotice={{ count: 5, at: Date.now() }}
+            theme="dark"
+            onToggleTheme={() => {}}
+            user={null}
+            onLogout={() => {}}
+          />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    // 165 - 140 = 25 runs from 120 - 102 = 18 balls.
+    expect(screen.getByText(/Need/i).textContent).toMatch(/Need\s*25\s*runs\s*from\s*18\s*balls/i);
+    expect(screen.getByText('Model estimate')).toBeInTheDocument();
+    expect(screen.getByText('Illustrative')).toBeInTheDocument();
+    expect(container.querySelector('.scoreboard-header')).toHaveClass('lights-dimmed');
+    expect(screen.getByText(/Reconnecting to stadium feed/i)).toBeInTheDocument();
+    expect(screen.getByText('Recovered 5 balls')).toBeInTheDocument();
+  });
+
+  it('CricketGround event animations trigger only on new live balls (not load, match switch, or replay)', async () => {
+    const CricketGround = (await import('../src/components/CricketGround.jsx')).default;
+    const wicketBall1 = { seq: 5, over: 0, ballInOver: 5, runsBat: 0, extras: 0, wicket: true, wicketKind: 'bowled', batter: 'Aarav', bowler: 'Sandeep' };
+    const fourBall = { seq: 6, over: 0, ballInOver: 6, runsBat: 4, extras: 0, wicket: false, batter: 'Rohan', bowler: 'Sandeep' };
+    const sixBall = { seq: 7, over: 1, ballInOver: 1, runsBat: 6, extras: 0, wicket: false, batter: 'Rohan', bowler: 'Vikram' };
+
+    // 1. Initial load with wicket must NOT shatter stumps or show dismissed card.
+    const { container, rerender } = render(
+      <CricketGround ball={wicketBall1} matchId="demo" liveEventSeq={null} />
+    );
+    expect(container.querySelector('.stumps-group')).not.toHaveClass('is-shattered');
+    expect(screen.queryByText('WICKET')).not.toBeInTheDocument();
+
+    // 2. Replayed ball (liveEventSeq does not match ball.seq) must NOT fire FOUR FX.
+    rerender(
+      <CricketGround ball={fourBall} matchId="demo" liveEventSeq={999} />
+    );
+    expect(container.querySelector('.ground-panel')).not.toHaveClass('ground-fx-four');
+
+    // 3. Genuinely new live SIX ball MUST fire SIX animation + gold fireworks.
+    rerender(
+      <CricketGround ball={sixBall} matchId="demo" liveEventSeq={7} />
+    );
+    expect(container.querySelector('.ground-panel')).toHaveClass('ground-fx-six');
+    expect(container.querySelectorAll('.fx-firework-dot').length).toBeGreaterThan(0);
+
+    // 4. Match switch must clear any active FX immediately.
+    rerender(
+      <CricketGround ball={wicketBall1} matchId="classic-1" liveEventSeq={5} />
+    );
+    expect(container.querySelector('.ground-panel')).not.toHaveClass('ground-fx-six');
+    expect(container.querySelector('.stumps-group')).not.toHaveClass('is-shattered');
+  });
+
+  it('hides Cycle N label and collapses Innings 1 summary by default in innings 2', async () => {
+    const SummaryCards = (await import('../src/components/SummaryCards.jsx')).default;
+
+    const cycle3Match = {
+      id: 'demo',
+      status: 'live',
+      format: 20,
+      cycle: 3,
+      currentInnings: 2,
+      teams: { teamA: 'Alpha', teamB: 'Beta', teamAShort: 'ALP', teamBShort: 'BET', innings1Team: 'Alpha', innings2Team: 'Beta' },
+      scorecard: { innings: 2, runs: 80, wickets: 2, legalBalls: 60, overs: '10.0', runRate: '8.00', target: 150, requiredRunRate: '7.00', currentBatters: [], bowlers: [] }
+    };
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ScoreboardHeader
+            matches={[cycle3Match]}
+            activeMatchId="demo"
+            onSelectMatch={() => {}}
+            match={cycle3Match}
+            recentBalls={[]}
+            wsStatus="connected"
+            online={true}
+            theme="dark"
+            onToggleTheme={() => {}}
+            user={null}
+            onLogout={() => {}}
+          />
+          <SummaryCards
+            currentInnings={2}
+            summaries={[
+              { matchId: 'demo', cycleId: 'c3', innings: 1, text: 'Alpha scored 149/7.', highlights: ['Top scorer: A'] }
+            ]}
+          />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    // No Cycle label in hero header.
+    expect(screen.queryByText(/Cycle 3/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/C3\b/)).not.toBeInTheDocument();
+
+    // Innings 1 summary is collapsed by default in innings 2.
+    const toggle = screen.getByRole('button', { name: /Innings 1 Summary/i });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Alpha scored 149/7.')).not.toBeInTheDocument();
+
+    // User can expand manually.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Alpha scored 149/7.')).toBeInTheDocument();
+  });
+
+  it('shows slim sticky score bar above tabs when hero scrolls out of view', async () => {
+    const origWS = global.WebSocket;
+    const origIO = global.IntersectionObserver;
+    let ioCallback = null;
+
+    global.WebSocket = class MockWS {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+      }
+      close() {}
+    };
+    global.IntersectionObserver = class MockIO {
+      constructor(cb) {
+        ioCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    try {
+      const chaseMatch = {
+        id: 'demo',
+        status: 'live',
+        format: 20,
+        cycle: 1,
+        cycleId: 'cycle-sticky',
+        currentInnings: 2,
+        teams: { teamA: 'Alpha', teamB: 'Beta', teamAShort: 'ALP', teamBShort: 'BET', innings1Team: 'Alpha', innings2Team: 'Beta' },
+        scorecard: { innings: 2, runs: 110, wickets: 3, legalBalls: 90, overs: '15.0', runRate: '7.33', target: 151, requiredRunRate: '8.20', currentBatters: [], bowlers: [] }
+      };
+
+      global.fetch = vi.fn(async (url) => {
+        const u = String(url);
+        if (u.endsWith('/api/matches/demo')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ match: chaseMatch }) };
+        }
+        if (u.endsWith('/api/matches')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ matches: [chaseMatch] }) };
+        }
+        if (u.includes('/balls')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ balls: [] }) };
+        }
+        if (u.includes('/leaderboard')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ leaderboard: [] }) };
+        }
+        if (u.includes('/summaries')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ summaries: [] }) };
+        }
+        if (u.includes('/chat')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ messages: [] }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) };
+      });
+
+      const { container } = render(
+        <MemoryRouter>
+          <AuthProvider>
+            <MatchCentrePage theme="dark" onToggleTheme={() => {}} />
+          </AuthProvider>
+        </MemoryRouter>
+      );
+
+      await waitFor(() => expect(screen.getByText('110/3')).toBeInTheDocument());
+      expect(screen.queryByRole('region', { name: /Compact live score/i })).not.toBeInTheDocument();
+
+      // Simulate scrolling hero out of view.
+      act(() => {
+        ioCallback?.([{ isIntersecting: false }]);
+      });
+
+      const miniBar = screen.getByRole('region', { name: /Compact live score/i });
+      expect(miniBar).toHaveTextContent('BET');
+      expect(miniBar).toHaveTextContent('110/3');
+      expect(miniBar).toHaveTextContent('(15.0)');
+      expect(miniBar).toHaveTextContent('Need 41 off 30');
+
+      // Slim score bar is placed BEFORE the tablist inside sticky-chrome so it never covers tabs.
+      const chrome = container.querySelector('.sticky-chrome');
+      expect(chrome.firstElementChild).toBe(miniBar);
+      expect(chrome.lastElementChild).toHaveAttribute('role', 'tablist');
+    } finally {
+      global.WebSocket = origWS;
+      global.IntersectionObserver = origIO;
+    }
+  });
 });

@@ -410,6 +410,9 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
       expect(getRes.status).toBe(200);
       expect(getRes.body.summaries.length).toBe(1);
       expect(getRes.body.summaries[0].highlights.length).toBe(3);
+      expect(getRes.body.summaries[0].highlights.join(' ')).not.toContain('wicket(s)');
+      expect(getRes.body.summaries[0].highlights[2]).toContain('Innings boundaries:');
+      expect(getRes.body.summaries[0].highlights[2]).not.toMatch(/\(.*fours.*total\)/i);
       expect(getRes.body.summaries[0].text).not.toContain('999');
 
       // Emit a commentary event with source and verify WS payload forwards source.

@@ -16,12 +16,49 @@ const LANG_KEY = 'kb_lang';
 const MAX_BALLS_PAGE = 5000;
 const MAX_BALL_PAGES = 5;
 const TABS = [
-  { id: 'feed', label: 'Feed' },
-  { id: 'predict', label: 'Predict' },
-  { id: 'leaderboard', label: 'Leaderboard' },
-  { id: 'chat', label: 'Chat' },
-  { id: 'ask', label: 'Ask' }
+  { id: 'feed', label: 'Feed', icon: 'feed' },
+  { id: 'predict', label: 'Predict', icon: 'predict' },
+  { id: 'leaderboard', label: 'Leaderboard', icon: 'leaderboard' },
+  { id: 'chat', label: 'Chat', icon: 'chat' },
+  { id: 'ask', label: 'Ask', icon: 'ask' }
 ];
+
+function TabIcon({ kind }) {
+  switch (kind) {
+    case 'feed':
+      return (
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 5h12M4 10h12M4 15h8" />
+        </svg>
+      );
+    case 'predict':
+      return (
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="10" cy="10" r="7" />
+          <circle cx="10" cy="10" r="3" />
+          <path d="M10 3v2M10 15v2M3 10h2M15 10h2" />
+        </svg>
+      );
+    case 'leaderboard':
+      return (
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 16v-5h3v5M8.5 16V6h3v10M13 16v-7h3v7" />
+        </svg>
+      );
+    case 'chat':
+      return (
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v7A1.5 1.5 0 0 1 14.5 14H9l-4 3v-3H5.5A1.5 1.5 0 0 1 4 12.5z" />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M10 3l1.8 4.2L16 9l-4.2 1.8L10 15l-1.8-4.2L4 9l4.2-1.8z" />
+        </svg>
+      );
+  }
+}
 
 /**
  * Fetches all retained deliveries ascending from `startSince` using cursor paging
@@ -100,6 +137,22 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
   const lastAnnounceRef = useRef(0);
   const activeCycleIdRef = useRef(null);
   const cycleReqTokenRef = useRef(0);
+  const headerRef = useRef(null);
+  const [heroOutOfView, setHeroOutOfView] = useState(false);
+
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        setHeroOutOfView(!entry.isIntersecting);
+      },
+      { threshold: 0.05 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const changeLang = useCallback((nextLang) => {
     setLang(nextLang);
@@ -178,7 +231,9 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
   const {
     status: wsStatus,
     lastSeq,
+    lastLiveBallSeq,
     replayGap: wsReplayGap,
+    recoveredNotice,
     offlineLab,
     simulateOffline,
     manualReconnect,
@@ -364,6 +419,24 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
   }
 
   const effectiveReplayGap = wsReplayGap || restReplayGap;
+  const scorecard = match?.scorecard;
+  const activeInnings = scorecard?.innings ?? match?.currentInnings ?? 1;
+  const battingTeamShort =
+    activeInnings === 2
+      ? match?.teams?.teamBShort || match?.teams?.innings2Team || match?.teams?.teamB
+      : match?.teams?.teamAShort || match?.teams?.innings1Team || match?.teams?.teamA;
+  const totalBalls = Math.max(6, Number(match?.format || 20) * 6);
+  const ballsLeft = Math.max(0, totalBalls - Number(scorecard?.legalBalls ?? 0));
+  const hasChaseTarget =
+    activeInnings === 2 && scorecard?.target !== null && scorecard?.target !== undefined;
+  const runsNeeded = hasChaseTarget ? Math.max(0, Number(scorecard.target) - Number(scorecard.runs ?? 0)) : 0;
+  const showStickyChase =
+    hasChaseTarget &&
+    runsNeeded > 0 &&
+    ballsLeft > 0 &&
+    Number(scorecard?.wickets ?? 0) < 10 &&
+    match?.status !== 'completed';
+  const stickyBadgeKey = !online ? 'offline' : wsStatus;
 
   return (
     <div className="app-container">
@@ -373,6 +446,7 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
       </div>
 
       <ScoreboardHeader
+        headerRef={headerRef}
         matches={matches}
         activeMatchId={activeMatchId}
         onSelectMatch={(id) => navigate(id === 'demo' ? '/' : `/match/${id}`)}
@@ -381,30 +455,54 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
         wsStatus={wsStatus}
         online={online}
         replayGap={effectiveReplayGap}
+        recoveredNotice={recoveredNotice}
+        lastLiveBallSeq={lastLiveBallSeq}
         theme={theme}
         onToggleTheme={onToggleTheme}
         user={user}
         onLogout={logout}
       />
 
-      <nav className="tab-bar" role="tablist" aria-label="Match centre sections">
-        {TABS.map((t, idx) => (
-          <button
-            key={t.id}
-            id={`tab-${t.id}`}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === t.id}
-            aria-controls={`panel-${t.id}`}
-            tabIndex={activeTab === t.id ? 0 : -1}
-            className={`tab-btn ${activeTab === t.id ? 'active' : ''}`}
-            onClick={() => setActiveTab(t.id)}
-            onKeyDown={(e) => handleTabKeyDown(e, idx)}
-          >
-            {t.label}
-          </button>
-        ))}
-      </nav>
+      <div className="sticky-chrome">
+        {heroOutOfView && scorecard && (
+          <div className="sticky-score-bar" role="region" aria-label="Compact live score">
+            <span className="sticky-team">{battingTeamShort}</span>
+            <strong className="sticky-score">
+              {scorecard.runs}/{scorecard.wickets}
+            </strong>
+            <span className="sticky-overs">({scorecard.overs})</span>
+            {showStickyChase && (
+              <span className="sticky-chase">
+                Need {runsNeeded} off {ballsLeft}
+              </span>
+            )}
+            <span
+              className={`sticky-status-dot conn-${stickyBadgeKey}`}
+              aria-label={`Status: ${stickyBadgeKey}`}
+            />
+          </div>
+        )}
+
+        <nav className="tab-bar" role="tablist" aria-label="Match centre sections">
+          {TABS.map((t, idx) => (
+            <button
+              key={t.id}
+              id={`tab-${t.id}`}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === t.id}
+              aria-controls={`panel-${t.id}`}
+              tabIndex={activeTab === t.id ? 0 : -1}
+              className={`tab-btn ${activeTab === t.id ? 'active' : ''}`}
+              onClick={() => setActiveTab(t.id)}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+            >
+              <TabIcon kind={t.icon} />
+              <span className="tab-label">{t.label}</span>
+            </button>
+          ))}
+        </nav>
+      </div>
 
       <main
         id={`panel-${activeTab}`}
@@ -417,6 +515,7 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
             matchId={activeMatchId}
             balls={currentCycleBalls}
             summaries={summaries}
+            currentInnings={activeInnings}
             loading={loading}
             error={error}
             onRetry={loadInitialData}
