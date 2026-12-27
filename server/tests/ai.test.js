@@ -886,4 +886,105 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
     expect(midSentence.source).toBe('template');
     expect(midSentence.reason).toBe('invalid_entities');
   });
+
+  it('batches multiple queued balls into 1 background LLM call with per-ball validation and pluralized templates', async () => {
+    const { EventEmitter } = await import('node:events');
+    resetCommentaryCooldown();
+
+    // Template pluralization check
+    expect(
+      buildTemplateCommentary(
+        { seq: 1, over: 0, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', runsBat: 1, extras: 0, wicket: false },
+        null,
+        'en'
+      )
+    ).toContain('for 1 run.');
+    expect(
+      buildTemplateCommentary(
+        { seq: 2, over: 0, ballInOver: 2, batter: 'Aarav', bowler: 'Sandeep', runsBat: 2, extras: 0, wicket: false },
+        null,
+        'en'
+      )
+    ).toContain('for 2 runs.');
+
+    const events = new EventEmitter();
+    const emitted = [];
+    events.on('commentary', (c) => emitted.push(c));
+
+    let batchCalls = 0;
+    const queue = new CommentaryQueue({
+      events,
+      batchSize: 3,
+      batchWaitMs: 5000,
+      persistFn: async () => {},
+      batchProvider: async ({ items }) => {
+        batchCalls += 1;
+        return JSON.stringify({
+          [String(items[0].seq)]: 'Aarav punches Sandeep for 1.',
+          [String(items[1].seq)]: 'Aarav smashes 99 runs!', // invalid number -> fallback ONLY this ball!
+          [String(items[2].seq)]: 'FOUR! Aarav beats Sandeep for 4!'
+        });
+      }
+    });
+
+    try {
+      queue.enqueue({
+        matchId: 'demo',
+        ball: { seq: 10, over: 1, ballInOver: 4, batter: 'Aarav', bowler: 'Sandeep', runsBat: 1, extras: 0, wicket: false }
+      });
+      queue.enqueue({
+        matchId: 'demo',
+        ball: { seq: 11, over: 1, ballInOver: 5, batter: 'Aarav', bowler: 'Sandeep', runsBat: 2, extras: 0, wicket: false }
+      });
+      queue.enqueue({
+        matchId: 'demo',
+        ball: { seq: 12, over: 1, ballInOver: 6, batter: 'Aarav', bowler: 'Sandeep', runsBat: 4, extras: 0, wicket: false }
+      });
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(batchCalls).toBe(1);
+      expect(emitted).toHaveLength(3);
+      expect(emitted.find((e) => e.seq === 10)?.source).toBe('ai');
+      expect(emitted.find((e) => e.seq === 11)?.source).toBe('template');
+      expect(emitted.find((e) => e.seq === 12)?.source).toBe('ai');
+    } finally {
+      queue.stop();
+    }
+
+    // Batched HTTP 429 enters cooldown once and falls back all items cleanly.
+    const events429 = new EventEmitter();
+    const emitted429 = [];
+    events429.on('commentary', (c) => emitted429.push(c));
+    const cooldownState = { until: 0, consecutive429s: 0 };
+    const q429 = new CommentaryQueue({
+      events: events429,
+      batchSize: 2,
+      batchWaitMs: 5000,
+      cooldownState,
+      rateLimitCooldownMs: 60_000,
+      persistFn: async () => {},
+      batchProvider: async () => {
+        const err = new Error('Gemini API HTTP 429');
+        err.status = 429;
+        throw err;
+      }
+    });
+
+    try {
+      q429.enqueue({
+        matchId: 'demo',
+        ball: { seq: 20, over: 3, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', runsBat: 0, extras: 0, wicket: false }
+      });
+      q429.enqueue({
+        matchId: 'demo',
+        ball: { seq: 21, over: 3, ballInOver: 2, batter: 'Aarav', bowler: 'Sandeep', runsBat: 6, extras: 0, wicket: false }
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(emitted429).toHaveLength(2);
+      expect(emitted429.every((e) => e.source === 'template')).toBe(true);
+      expect(cooldownState.until).toBeGreaterThan(Date.now());
+    } finally {
+      q429.stop();
+    }
+  });
 });

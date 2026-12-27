@@ -81,17 +81,18 @@ export function buildTemplateCommentary(ball, score = null, lang = 'en') {
   }
 
   // Default: English
+  const pluralRun = (n) => `${n} ${n === 1 ? 'run' : 'runs'}`;
   if (ball.wicket) {
     return `WICKET! ${batter} is ${ball.wicketKind || 'out'} off ${bowler}!${scoreSuffix}`;
   }
   if (ball.extraType === 'wide') {
-    return `Wide ball from ${bowler}, ${extras} extra run(s).${scoreSuffix}`;
+    return `Wide ball from ${bowler}, ${pluralRun(extras)} extra.${scoreSuffix}`;
   }
   if (ball.extraType === 'noball') {
-    return `No-ball by ${bowler}! ${totalRuns} run(s) added.${scoreSuffix}`;
+    return `No-ball by ${bowler}! ${pluralRun(totalRuns)} added.${scoreSuffix}`;
   }
   if (ball.extraType === 'bye' || ball.extraType === 'legbye') {
-    return `${ball.extraType === 'bye' ? 'Bye' : 'Leg-bye'} taken, ${extras} extra run(s).${scoreSuffix}`;
+    return `${ball.extraType === 'bye' ? 'Bye' : 'Leg-bye'} taken, ${pluralRun(extras)} extra.${scoreSuffix}`;
   }
   if (runsBat === 6) {
     return `SIX! ${batter} launches ${bowler} for 6 runs!${scoreSuffix}`;
@@ -102,7 +103,7 @@ export function buildTemplateCommentary(ball, score = null, lang = 'en') {
   if (totalRuns === 0) {
     return `Dot ball. ${bowler} keeps it tight against ${batter}.${scoreSuffix}`;
   }
-  return `${batter} works ${bowler} for ${totalRuns} run(s).${scoreSuffix}`;
+  return `${batter} works ${bowler} for ${pluralRun(totalRuns)}.${scoreSuffix}`;
 }
 
 function defaultCommentaryProvider({ prompt, timeoutMs }) {
@@ -288,18 +289,178 @@ export class CommentaryBudget {
  * Also shares the global Gemini HTTP 429 circuit breaker with exponential
  * backoff and logs an hourly AI-vs-template counter.
  */
+function buildBallFactData(ball, score = null) {
+  return {
+    delivery: ballLabel(ball),
+    batter: ball.batter,
+    bowler: ball.bowler,
+    runsBat: Number(ball.runsBat || 0),
+    extras: Number(ball.extras || 0),
+    totalRunsOnBall: Number(ball.runsBat || 0) + Number(ball.extras || 0),
+    extraType: ball.extraType || null,
+    wicket: Boolean(ball.wicket),
+    wicketKind: ball.wicketKind || null,
+    ...(score ? { score: `${score.runs}/${score.wickets}`, overs: score.overs } : {})
+  };
+}
+
+function defaultBatchCommentaryProvider({ prompt, timeoutMs }) {
+  return callGeminiText({
+    systemInstruction:
+      'You are a concise cricket commentator. Return ONLY a strict JSON object mapping each delivery "seq" string to EXACTLY ONE short exciting line using ONLY that delivery\'s facts. Never invent player names, venues, career stats, or numbers not present in that delivery\'s facts.',
+    prompt,
+    timeoutMs,
+    jsonMode: true
+  });
+}
+
+function parseBatchJson(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Generates validated commentary for multiple queued deliveries in ONE LLM call
+ * to respect free-tier RPM quotas. Each delivery's line is validated independently
+ * against its own numbers and entities; invalid/missing entries fall back strictly
+ * to their own deterministic template without discarding valid siblings.
+ */
+export async function generateBatchedCommentary({
+  items,
+  lang = 'en',
+  batchProvider,
+  provider,
+  timeoutMs
+}) {
+  const safeLang = SUPPORTED_LANGS.includes(lang) ? lang : 'en';
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (items.length === 1 && !batchProvider) {
+    const single = await generateCommentaryLine({
+      ball: items[0].ball,
+      score: items[0].score,
+      lang: safeLang,
+      provider,
+      timeoutMs
+    });
+    return [{ seq: items[0].ball.seq, ...single }];
+  }
+
+  const prepared = items.map((item) => {
+    const facts = buildBallFactData(item.ball, item.score);
+    return {
+      seq: item.ball.seq,
+      facts,
+      template: buildTemplateCommentary(item.ball, item.score, safeLang),
+      allowedNumbers: collectAllowedNumbers(facts),
+      allowedEntities: collectAllowedEntities(facts)
+    };
+  });
+
+  if (!batchProvider && !hasAvailableLlmProvider()) {
+    return prepared.map((p) => ({
+      seq: p.seq,
+      text: p.template,
+      lang: safeLang,
+      source: 'template',
+      reason: 'no_api_key'
+    }));
+  }
+
+  const envTimeout = Number(process.env.LLM_TIMEOUT_COMMENTARY_MS);
+  const effectiveTimeout =
+    timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 50 ? envTimeout : 3000);
+  const prompt = `Write one line of cricket commentary in ${LANG_LABELS[safeLang]} for each delivery below. Return strict JSON object {"<seq>":"<line>"}:\n${JSON.stringify(
+    prepared.map((p) => ({ seq: String(p.seq), facts: p.facts }))
+  )}`;
+
+  const llmFn = batchProvider || defaultBatchCommentaryProvider;
+  try {
+    const raw = await withTimeout(
+      llmFn({ prompt, lang: safeLang, items: prepared.map((p) => ({ seq: p.seq, facts: p.facts })), timeoutMs: effectiveTimeout }),
+      effectiveTimeout,
+      'Batched Commentary LLM'
+    );
+    const map = parseBatchJson(raw);
+    if (!map) {
+      return prepared.map((p) => ({
+        seq: p.seq,
+        text: p.template,
+        lang: safeLang,
+        source: 'template',
+        reason: 'invalid_json'
+      }));
+    }
+
+    return prepared.map((p) => {
+      const candidate = String(map[String(p.seq)] || '').replace(/\s+/g, ' ').trim();
+      if (!candidate) {
+        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', reason: 'missing_item' };
+      }
+      const numCheck = validateNumericalClaims(candidate, p.allowedNumbers);
+      if (!numCheck.valid) {
+        logger.warn('Rejected batched AI commentary with unexpected numbers; using template', {
+          seq: p.seq,
+          unexpectedNumbers: numCheck.unexpectedNumbers
+        });
+        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', reason: 'invalid_numbers' };
+      }
+      const entCheck = validateEntityClaims(candidate, p.allowedEntities);
+      if (!entCheck.valid) {
+        logger.warn('Rejected batched AI commentary with unexpected entities; using template', {
+          seq: p.seq,
+          unexpectedEntities: entCheck.unexpectedEntities
+        });
+        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', reason: 'invalid_entities' };
+      }
+      return { seq: p.seq, text: candidate, lang: safeLang, source: 'ai', reason: null };
+    });
+  } catch (err) {
+    const status = err && typeof err === 'object' ? err.status : undefined;
+    logger.warn('Batched AI commentary failed or timed out; using template fallback', {
+      batchSize: prepared.length,
+      lang: safeLang,
+      code: err && typeof err === 'object' ? err.code : undefined,
+      ...(status ? { status } : {}),
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return prepared.map((p) => ({
+      seq: p.seq,
+      text: p.template,
+      lang: safeLang,
+      source: 'template',
+      reason: 'provider_error',
+      ...(status ? { status } : {})
+    }));
+  }
+}
+
 export class CommentaryQueue {
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? 2;
     this.maxQueueSize = options.maxQueueSize ?? 50;
+    this.batchSize = Math.max(1, Math.min(10, Number(options.batchSize) || 1));
+    this.batchWaitMs = Math.max(0, Number(options.batchWaitMs) || 0);
     this.rateLimitCooldownMs = options.rateLimitCooldownMs;
     this.cooldownState = options.cooldownState || null;
     this.provider = options.provider;
+    this.batchProvider = options.batchProvider;
     this.timeoutMs = options.timeoutMs;
     this.persistFn = options.persistFn || defaultPersistCommentary;
     this.events = options.events || matchEvents;
     this.queue = [];
     this.active = 0;
+    this.batchTimer = null;
     this.stats = {
       hourStartMs: Date.now(),
       ai: 0,
@@ -325,6 +486,13 @@ export class CommentaryQueue {
     return { ...this.stats };
   }
 
+  stop() {
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+  }
+
   emitTemplate({ matchId, ball, score = null, lang = 'en', reason = 'routine_ball' }) {
     const text = buildTemplateCommentary(ball, score, lang);
     void this.#finalize(matchId, ball.seq, lang, text, 'template');
@@ -348,37 +516,89 @@ export class CommentaryQueue {
     }
 
     this.queue.push({ matchId, ball, score, lang });
-    this.#drain();
+    if (this.batchSize > 1 && this.batchWaitMs > 0 && this.queue.length < this.batchSize) {
+      if (!this.batchTimer) {
+        this.batchTimer = setTimeout(() => {
+          this.batchTimer = null;
+          this.#drain(true);
+        }, this.batchWaitMs);
+        this.batchTimer.unref?.();
+      }
+    } else {
+      if (this.batchTimer && this.queue.length >= this.batchSize) {
+        clearTimeout(this.batchTimer);
+        this.batchTimer = null;
+      }
+      this.#drain(true);
+    }
     return { queued: true, fallback: false };
   }
 
-  #drain() {
+  #drain(allowPartial = false) {
     while (this.active < this.concurrency && this.queue.length > 0) {
-      const job = this.queue.shift();
+      if (this.batchSize > 1 && !allowPartial && this.queue.length < this.batchSize) break;
+      const first = this.queue[0];
+      // Group consecutive deliveries from the same matchId + lang into one LLM batch.
+      const batch = [];
+      while (
+        batch.length < this.batchSize &&
+        this.queue.length > 0 &&
+        this.queue[0].matchId === first.matchId &&
+        this.queue[0].lang === first.lang
+      ) {
+        batch.push(this.queue.shift());
+      }
       this.active += 1;
-      void this.#runJob(job).finally(() => {
+      void this.#runBatch(batch).finally(() => {
         this.active -= 1;
-        this.#drain();
+        this.#drain(this.queue.length >= this.batchSize);
       });
     }
   }
 
-  async #runJob(job) {
-    const result = await generateCommentaryLine({
-      ball: job.ball,
-      score: job.score,
-      lang: job.lang,
+  async #runBatch(jobs) {
+    if (jobs.length === 1 && !this.batchProvider) {
+      const job = jobs[0];
+      const result = await generateCommentaryLine({
+        ball: job.ball,
+        score: job.score,
+        lang: job.lang,
+        provider: this.provider,
+        timeoutMs: this.timeoutMs
+      });
+      if (result.status === 429) {
+        recordQueue429(this.cooldownState, this.rateLimitCooldownMs, {
+          source: 'commentary',
+          matchId: job.matchId,
+          seq: job.ball.seq
+        });
+      }
+      await this.#finalize(job.matchId, job.ball.seq, result.lang, result.text, result.source);
+      return;
+    }
+
+    const results = await generateBatchedCommentary({
+      items: jobs,
+      lang: jobs[0].lang,
+      batchProvider: this.batchProvider,
       provider: this.provider,
       timeoutMs: this.timeoutMs
     });
-    if (result.status === 429) {
+
+    const saw429 = results.some((r) => r.status === 429);
+    if (saw429) {
       recordQueue429(this.cooldownState, this.rateLimitCooldownMs, {
-        source: 'commentary',
-        matchId: job.matchId,
-        seq: job.ball.seq
+        source: 'commentary_batch',
+        matchId: jobs[0].matchId,
+        seq: jobs[0].ball.seq
       });
     }
-    await this.#finalize(job.matchId, job.ball.seq, result.lang, result.text, result.source);
+
+    for (let i = 0; i < jobs.length; i++) {
+      const job = jobs[i];
+      const r = results[i];
+      await this.#finalize(job.matchId, job.ball.seq, r.lang, r.text, r.source);
+    }
   }
 
   async #finalize(matchId, seq, lang, text, source) {
@@ -453,7 +673,19 @@ export async function getOrGenerateCommentary({
  */
 export function startCommentaryWorker(options = {}) {
   const events = options.events || matchEvents;
-  const worker = new CommentaryQueue(options);
+  const usesSingleProviderOnly = Boolean(
+    options.provider && !options.batchProvider && options.batchSize === undefined
+  );
+  const envBatchSize = Number(process.env.COMMENTARY_BATCH_SIZE);
+  const envBatchWaitMs = Number(process.env.COMMENTARY_BATCH_WAIT_MS);
+  const batchSize = usesSingleProviderOnly
+    ? 1
+    : options.batchSize ?? (Number.isFinite(envBatchSize) && envBatchSize >= 1 ? envBatchSize : 3);
+  const batchWaitMs = usesSingleProviderOnly
+    ? 0
+    : options.batchWaitMs ??
+      (Number.isFinite(envBatchWaitMs) && envBatchWaitMs >= 0 ? envBatchWaitMs : 6500);
+  const worker = new CommentaryQueue({ ...options, batchSize, batchWaitMs });
   const envKeyMoments = process.env.COMMENTARY_KEY_MOMENTS_ONLY === 'true';
   const keyMomentsOnly = options.keyMomentsOnly ?? envKeyMoments;
   const envPerMinute = Number(process.env.COMMENTARY_AI_PER_MINUTE);
@@ -482,6 +714,9 @@ export function startCommentaryWorker(options = {}) {
   return {
     queue: worker,
     budget,
-    stop: () => events.off('ball', onBall)
+    stop: () => {
+      worker.stop();
+      events.off('ball', onBall);
+    }
   };
 }
