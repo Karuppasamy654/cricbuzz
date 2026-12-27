@@ -7,7 +7,7 @@ import FeedTab from '../components/FeedTab.jsx';
 import LeaderboardTab from '../components/LeaderboardTab.jsx';
 import PredictTab from '../components/PredictTab.jsx';
 import ReconnectLab from '../components/ReconnectLab.jsx';
-import ScoreboardHeader from '../components/ScoreboardHeader.jsx';
+import ScoreboardHeader, { StadiumTopbar } from '../components/ScoreboardHeader.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useMatchSocket } from '../hooks/useMatchSocket.js';
 import { formatBallDescription } from '../utils/ballFormat.js';
@@ -16,49 +16,12 @@ const LANG_KEY = 'kb_lang';
 const MAX_BALLS_PAGE = 5000;
 const MAX_BALL_PAGES = 5;
 const TABS = [
-  { id: 'feed', label: 'Feed', icon: 'feed' },
-  { id: 'predict', label: 'Predict', icon: 'predict' },
-  { id: 'leaderboard', label: 'Leaderboard', icon: 'leaderboard' },
-  { id: 'chat', label: 'Chat', icon: 'chat' },
-  { id: 'ask', label: 'Ask', icon: 'ask' }
+  { id: 'feed', label: 'Live', ariaLabel: 'Live' },
+  { id: 'predict', label: 'Predict', ariaLabel: 'Predict' },
+  { id: 'leaderboard', label: 'Ranks', ariaLabel: 'Leaderboard' },
+  { id: 'chat', label: 'Chat', ariaLabel: 'Chat' },
+  { id: 'ask', label: 'Ask', ariaLabel: 'Ask' }
 ];
-
-function TabIcon({ kind }) {
-  switch (kind) {
-    case 'feed':
-      return (
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M4 5h12M4 10h12M4 15h8" />
-        </svg>
-      );
-    case 'predict':
-      return (
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <circle cx="10" cy="10" r="7" />
-          <circle cx="10" cy="10" r="3" />
-          <path d="M10 3v2M10 15v2M3 10h2M15 10h2" />
-        </svg>
-      );
-    case 'leaderboard':
-      return (
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M4 16v-5h3v5M8.5 16V6h3v10M13 16v-7h3v7" />
-        </svg>
-      );
-    case 'chat':
-      return (
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v7A1.5 1.5 0 0 1 14.5 14H9l-4 3v-3H5.5A1.5 1.5 0 0 1 4 12.5z" />
-        </svg>
-      );
-    default:
-      return (
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M10 3l1.8 4.2L16 9l-4.2 1.8L10 15l-1.8-4.2L4 9l4.2-1.8z" />
-        </svg>
-      );
-  }
-}
 
 /**
  * Fetches all retained deliveries ascending from `startSince` using cursor paging
@@ -445,118 +408,139 @@ export default function MatchCentrePage({ theme, onToggleTheme }) {
         {announcement}
       </div>
 
-      <ScoreboardHeader
-        headerRef={headerRef}
+      <StadiumTopbar
         matches={matches}
         activeMatchId={activeMatchId}
         onSelectMatch={(id) => navigate(id === 'demo' ? '/' : `/match/${id}`)}
-        match={match}
-        recentBalls={currentCycleBalls}
         wsStatus={wsStatus}
         online={online}
         replayGap={effectiveReplayGap}
         recoveredNotice={recoveredNotice}
-        lastLiveBallSeq={lastLiveBallSeq}
         theme={theme}
         onToggleTheme={onToggleTheme}
         user={user}
         onLogout={logout}
       />
 
-      <div className="sticky-chrome">
-        {heroOutOfView && scorecard && (
-          <div className="sticky-score-bar" role="region" aria-label="Compact live score">
-            <span className="sticky-team">{battingTeamShort}</span>
-            <strong className="sticky-score">
-              {scorecard.runs}/{scorecard.wickets}
-            </strong>
-            <span className="sticky-overs">({scorecard.overs})</span>
-            {showStickyChase && (
-              <span className="sticky-chase">
-                Need {runsNeeded} off {ballsLeft}
-              </span>
+      <div className="stadium-layout">
+        <div className="stadium-left-col">
+          <ScoreboardHeader
+            headerRef={headerRef}
+            matches={matches}
+            activeMatchId={activeMatchId}
+            onSelectMatch={(id) => navigate(id === 'demo' ? '/' : `/match/${id}`)}
+            match={match}
+            recentBalls={currentCycleBalls}
+            wsStatus={wsStatus}
+            online={online}
+            replayGap={effectiveReplayGap}
+            recoveredNotice={recoveredNotice}
+            lastLiveBallSeq={lastLiveBallSeq}
+            theme={theme}
+            onToggleTheme={onToggleTheme}
+            user={user}
+            onLogout={logout}
+            includeTopbar={false}
+          />
+        </div>
+
+        <div className="stadium-right-col">
+          <div className="sticky-chrome">
+            {heroOutOfView && scorecard && (
+              <div className="sticky-score-bar" role="region" aria-label="Compact live score">
+                <span className="sticky-team">{battingTeamShort}</span>
+                <strong className="sticky-score">
+                  {scorecard.runs}/{scorecard.wickets}
+                </strong>
+                <span className="sticky-overs">({scorecard.overs})</span>
+                {showStickyChase && (
+                  <span className="sticky-chase">
+                    Need {runsNeeded} off {ballsLeft}
+                  </span>
+                )}
+                <span
+                  className={`sticky-status-dot conn-${stickyBadgeKey}`}
+                  aria-label={`Status: ${stickyBadgeKey}`}
+                />
+              </div>
             )}
-            <span
-              className={`sticky-status-dot conn-${stickyBadgeKey}`}
-              aria-label={`Status: ${stickyBadgeKey}`}
-            />
+
+            <nav className="tab-bar pill-nav" role="tablist" aria-label="Match centre sections">
+              {TABS.map((t, idx) => (
+                <button
+                  key={t.id}
+                  id={`tab-${t.id}`}
+                  type="button"
+                  role="tab"
+                  aria-label={t.ariaLabel}
+                  aria-selected={activeTab === t.id}
+                  aria-controls={`panel-${t.id}`}
+                  tabIndex={activeTab === t.id ? 0 : -1}
+                  className={`tab-btn ${activeTab === t.id ? 'active' : ''}`}
+                  onClick={() => setActiveTab(t.id)}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                >
+                  <span className="tab-label">{t.label}</span>
+                </button>
+              ))}
+            </nav>
           </div>
-        )}
 
-        <nav className="tab-bar" role="tablist" aria-label="Match centre sections">
-          {TABS.map((t, idx) => (
-            <button
-              key={t.id}
-              id={`tab-${t.id}`}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === t.id}
-              aria-controls={`panel-${t.id}`}
-              tabIndex={activeTab === t.id ? 0 : -1}
-              className={`tab-btn ${activeTab === t.id ? 'active' : ''}`}
-              onClick={() => setActiveTab(t.id)}
-              onKeyDown={(e) => handleTabKeyDown(e, idx)}
-            >
-              <TabIcon kind={t.icon} />
-              <span className="tab-label">{t.label}</span>
-            </button>
-          ))}
-        </nav>
+          <main
+            id={`panel-${activeTab}`}
+            role="tabpanel"
+            aria-labelledby={`tab-${activeTab}`}
+            className="main-content"
+          >
+            {activeTab === 'feed' && (
+              <FeedTab
+                matchId={activeMatchId}
+                balls={currentCycleBalls}
+                summaries={summaries}
+                currentInnings={activeInnings}
+                loading={loading}
+                error={error}
+                onRetry={loadInitialData}
+                lang={lang}
+                onChangeLang={changeLang}
+              />
+            )}
+
+            {activeTab === 'predict' && <PredictTab match={match} balls={currentCycleBalls} />}
+
+            {activeTab === 'leaderboard' && (
+              <LeaderboardTab
+                leaderboard={leaderboard}
+                loading={loading}
+                error={error}
+                onRetry={loadInitialData}
+              />
+            )}
+
+            {activeTab === 'chat' && (
+              <ChatTab
+                matchId={activeMatchId}
+                messages={chatMessages}
+                loading={loading}
+                error={error}
+                onRetry={loadInitialData}
+                onSent={(msg) =>
+                  setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+                }
+              />
+            )}
+
+            {activeTab === 'ask' && <AskTab matchId={activeMatchId} />}
+
+            <ReconnectLab
+              offlineLab={offlineLab}
+              lastSeq={lastSeq}
+              onSimulateOffline={simulateOffline}
+              onManualReconnect={manualReconnect}
+            />
+          </main>
+        </div>
       </div>
-
-      <main
-        id={`panel-${activeTab}`}
-        role="tabpanel"
-        aria-labelledby={`tab-${activeTab}`}
-        className="main-content"
-      >
-        {activeTab === 'feed' && (
-          <FeedTab
-            matchId={activeMatchId}
-            balls={currentCycleBalls}
-            summaries={summaries}
-            currentInnings={activeInnings}
-            loading={loading}
-            error={error}
-            onRetry={loadInitialData}
-            lang={lang}
-            onChangeLang={changeLang}
-          />
-        )}
-
-        {activeTab === 'predict' && <PredictTab match={match} balls={currentCycleBalls} />}
-
-        {activeTab === 'leaderboard' && (
-          <LeaderboardTab
-            leaderboard={leaderboard}
-            loading={loading}
-            error={error}
-            onRetry={loadInitialData}
-          />
-        )}
-
-        {activeTab === 'chat' && (
-          <ChatTab
-            matchId={activeMatchId}
-            messages={chatMessages}
-            loading={loading}
-            error={error}
-            onRetry={loadInitialData}
-            onSent={(msg) =>
-              setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
-            }
-          />
-        )}
-
-        {activeTab === 'ask' && <AskTab matchId={activeMatchId} />}
-
-        <ReconnectLab
-          offlineLab={offlineLab}
-          lastSeq={lastSeq}
-          onSimulateOffline={simulateOffline}
-          onManualReconnect={manualReconnect}
-        />
-      </main>
     </div>
   );
 }

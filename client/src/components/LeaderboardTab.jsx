@@ -31,67 +31,78 @@ export default function LeaderboardTab({ leaderboard, loading, error, onRetry })
     );
   }
 
+  const rows = leaderboard || [];
+  const first = rows.find((r) => r.rank === 1) || rows[0];
+  const second = rows.find((r) => r.rank === 2);
+  const third = rows.find((r) => r.rank === 3);
+  const rest = rows.filter((r) => r !== first && r !== second && r !== third);
+  const podium = [second, first, third].filter(Boolean);
+
   return (
-    <div className="panel">
+    <div className="panel fanzone-panel">
       <div className="panel-header">
-        <h2>Live leaderboard</h2>
+        <h2 className="stadium-heading">Leaderboard</h2>
         <span className="pill-subtle">Updates after every over</span>
       </div>
 
-      {!leaderboard || leaderboard.length === 0 ? (
+      {rows.length === 0 ? (
         <div className="empty-state">
-          <p>No predictions scored yet. Place a prediction to appear on the board.</p>
+          <p>No predictions scored yet. Place a prediction to appear on the podium.</p>
         </div>
       ) : (
-        <div className="table-wrap">
-          <table className="lb-table">
-            <thead>
-              <tr>
-                <th scope="col">Rank</th>
-                <th scope="col">Player</th>
-                <th scope="col">Pts</th>
-                <th scope="col">Exact</th>
-                <th scope="col">Adj</th>
-                <th scope="col">Total</th>
-              </tr>
-            </thead>
-            <tbody>
-              {leaderboard.map((row) => {
+        <>
+          {/* Top-3 Podium */}
+          <ol className="podium-grid" aria-label="Top 3 players">
+            {podium.map((row) => {
+              const isMe = user && row.userId === user.id;
+              const tier = row.rank === 1 ? 'gold' : row.rank === 2 ? 'silver' : 'bronze';
+              return (
+                <li
+                  key={row.userId}
+                  className={`podium-slot tier-${tier} ${isMe ? 'is-me' : ''}`}
+                >
+                  <span className={`podium-medal medal-${tier}`}>{row.rank}</span>
+                  <span className="podium-avatar" aria-hidden="true">
+                    {getInitials(row.name)}
+                  </span>
+                  <span className="podium-name">
+                    {row.name}
+                    {isMe && <span className="you-chip">You</span>}
+                  </span>
+                  <strong className="podium-pts">{row.points} pts</strong>
+                  <span className="podium-meta">
+                    {row.correct} exact · {row.total} picks
+                  </span>
+                </li>
+              );
+            })}
+          </ol>
+
+          {/* Ranked rows for #4+ */}
+          {rest.length > 0 && (
+            <ol className="rank-list" aria-label="Remaining leaderboard rankings">
+              {rest.map((row) => {
                 const isMe = user && row.userId === user.id;
-                const podiumClass =
-                  row.rank === 1
-                    ? 'rank-gold'
-                    : row.rank === 2
-                      ? 'rank-silver'
-                      : row.rank === 3
-                        ? 'rank-bronze'
-                        : '';
                 return (
-                  <tr key={row.userId} className={`lb-row ${podiumClass} ${isMe ? 'lb-me' : ''}`}>
-                    <td>
-                      <span className={`rank-badge ${podiumClass}`}>#{row.rank}</span>
-                    </td>
-                    <td>
-                      <span className="lb-player">
-                        <span className="row-avatar" aria-hidden="true">
-                          {getInitials(row.name)}
-                        </span>
-                        <span className="lb-name">{row.name}</span>
-                        {isMe && <span className="you-chip">You</span>}
-                      </span>
-                    </td>
-                    <td>
-                      <strong className="lb-pts">{row.points}</strong>
-                    </td>
-                    <td>{row.correct}</td>
-                    <td>{row.partial ?? 0}</td>
-                    <td>{row.total}</td>
-                  </tr>
+                  <li key={row.userId} className={`rank-row ${isMe ? 'is-me' : ''}`}>
+                    <span className="rank-num">{row.rank}</span>
+                    <span className="row-avatar" aria-hidden="true">
+                      {getInitials(row.name)}
+                    </span>
+                    <span className="rank-player-info">
+                      <span className="lb-name">{row.name}</span>
+                      {isMe && <span className="you-chip">You</span>}
+                    </span>
+                    <span className="rank-detail">
+                      {row.correct} exact · {row.partial ?? 0} close
+                    </span>
+                    <strong className="rank-pts">{row.points} pts</strong>
+                  </li>
                 );
               })}
-            </tbody>
-          </table>
-        </div>
+            </ol>
+          )}
+        </>
       )}
     </div>
   );

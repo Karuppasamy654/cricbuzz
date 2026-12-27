@@ -1058,11 +1058,11 @@ describe('Phase 7 React components', () => {
     );
 
     // 165 - 140 = 25 runs from 120 - 102 = 18 balls.
-    expect(screen.getByText(/Need/i).textContent).toMatch(/Need\s*25\s*runs\s*from\s*18\s*balls/i);
+    expect(screen.getByText(/NEED 25 FROM 18 BALLS/i)).toBeInTheDocument();
     expect(screen.getByText('Model estimate')).toBeInTheDocument();
     expect(screen.getByText('Illustrative')).toBeInTheDocument();
     expect(container.querySelector('.scoreboard-header')).toHaveClass('lights-dimmed');
-    expect(screen.getByText(/Reconnecting to stadium feed/i)).toBeInTheDocument();
+    expect(screen.getByText(/Reconnecting to live stadium feed/i)).toBeInTheDocument();
     expect(screen.getByText('Recovered 5 balls')).toBeInTheDocument();
   });
 
@@ -1085,11 +1085,12 @@ describe('Phase 7 React components', () => {
     );
     expect(container.querySelector('.ground-panel')).not.toHaveClass('ground-fx-four');
 
-    // 3. Genuinely new live SIX ball MUST fire SIX animation + gold fireworks.
+    // 3. Genuinely new live SIX ball MUST fire SIX animation + MASSIVE SIX! overlay + gold fireworks.
     rerender(
       <CricketGround ball={sixBall} matchId="demo" liveEventSeq={7} />
     );
     expect(container.querySelector('.ground-panel')).toHaveClass('ground-fx-six');
+    expect(screen.getByText('MASSIVE SIX!')).toBeInTheDocument();
     expect(container.querySelectorAll('.fx-firework-dot').length).toBeGreaterThan(0);
 
     // 4. Match switch must clear any active FX immediately.
@@ -1239,5 +1240,38 @@ describe('Phase 7 React components', () => {
       global.WebSocket = origWS;
       global.IntersectionObserver = origIO;
     }
+  });
+
+  it('LeaderboardTab renders top-3 podium, remaining ranked rows, and highlights current user', async () => {
+    const LeaderboardTab = (await import('../src/components/LeaderboardTab.jsx')).default;
+    mockFetchSequence([
+      {
+        match: (u) => u.includes('/api/auth/me'),
+        status: 200,
+        body: { user: { id: 'u2', name: 'Arun', email: 'a@e.com', role: 'fan' } }
+      }
+    ]);
+
+    renderAuthed(
+      <LeaderboardTab
+        loading={false}
+        error=""
+        onRetry={() => {}}
+        leaderboard={[
+          { rank: 1, userId: 'u1', name: 'Priya', points: 420, correct: 4, partial: 1, total: 5 },
+          { rank: 2, userId: 'u2', name: 'Arun', points: 385, correct: 3, partial: 2, total: 5 },
+          { rank: 3, userId: 'u3', name: 'Meera', points: 360, correct: 3, partial: 1, total: 5 },
+          { rank: 4, userId: 'u4', name: 'Vikram', points: 300, correct: 2, partial: 1, total: 5 }
+        ]}
+      />
+    );
+
+    await waitFor(() => expect(screen.getByText('You')).toBeInTheDocument());
+    expect(screen.getByText('420 pts')).toBeInTheDocument();
+    expect(screen.getByText('385 pts')).toBeInTheDocument();
+    expect(screen.getByText('360 pts')).toBeInTheDocument();
+    expect(screen.getByText('Vikram')).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: /Top 3 players/i })).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: /Remaining leaderboard rankings/i })).toBeInTheDocument();
   });
 });

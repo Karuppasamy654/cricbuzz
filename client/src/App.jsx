@@ -4,13 +4,8 @@ import AuthView from './components/AuthView.jsx';
 import MatchCentrePage from './pages/MatchCentrePage.jsx';
 
 export default function App() {
-  // Keep theme in memory (defaulting to OS preference) per localStorage policy.
-  const [theme, setTheme] = useState(() => {
-    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
-      return 'light';
-    }
-    return 'dark';
-  });
+  // Default to the signature night-stadium dark theme (user can toggle to daytime light mode).
+  const [theme, setTheme] = useState('dark');
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);

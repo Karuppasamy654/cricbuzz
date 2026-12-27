@@ -4,10 +4,17 @@ import { apiRequest } from '../api.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
 const BUCKETS = [
-  { id: '0-5', label: '0–5 runs', hint: 'Tight over' },
-  { id: '6-10', label: '6–10 runs', hint: 'Par over' },
-  { id: '11+', label: '11+ runs', hint: 'Big over' }
+  { id: '0-5', label: '0–5 runs', hint: 'Tight over', tone: 'tone-cyan' },
+  { id: '6-10', label: '6–10 runs', hint: 'Par over', tone: 'tone-green' },
+  { id: '11+', label: '11+ runs', hint: 'Big over', tone: 'tone-gold' }
 ];
+
+function getResultBadge(pred) {
+  if (!pred.scored) return { label: 'Pending', cls: 'res-pending' };
+  if (pred.points >= 10) return { label: `Exact +${pred.points} pts`, cls: 'res-exact' };
+  if (pred.points > 0) return { label: `Close +${pred.points} pts`, cls: 'res-partial' };
+  return { label: 'Missed · 0 pts', cls: 'res-miss' };
+}
 
 export default function PredictTab({ match, balls }) {
   const { user, token } = useAuth();
@@ -16,7 +23,6 @@ export default function PredictTab({ match, balls }) {
   const currentInnings = scorecard?.innings ?? match?.currentInnings ?? 1;
   const formatOvers = match?.format || 20;
 
-  // Determine the next eligible over (an over with zero deliveries recorded yet).
   const inningsBalls = balls.filter((b) => b.innings === currentInnings);
   const currentOverStarted =
     inningsBalls.length > 0 ? Math.max(...inningsBalls.map((b) => b.over)) : -1;
@@ -103,10 +109,10 @@ export default function PredictTab({ match, balls }) {
   }
 
   return (
-    <div className="panel">
+    <div className="panel fanzone-panel">
       <div className="panel-header">
-        <h2>Over predictions</h2>
-        <span className="pill-subtle">10 pts exact · 3 pts adjacent</span>
+        <h2 className="stadium-heading">What happens next over?</h2>
+        <span className="pill-subtle">10 pts exact · 3 pts close</span>
       </div>
 
       {isMatchCompleted ? (
@@ -116,7 +122,7 @@ export default function PredictTab({ match, balls }) {
       ) : !user ? (
         <div className="empty-state">
           <p>Sign in to predict runs for the next over and climb the leaderboard.</p>
-          <Link to="/login" className="btn-primary btn-sm">
+          <Link to="/login" className="btn-primary">
             Login to predict
           </Link>
         </div>
@@ -127,7 +133,7 @@ export default function PredictTab({ match, balls }) {
       ) : (
         <>
           <div className="over-picker">
-            <span className="mini-label">Select upcoming over (Innings {currentInnings})</span>
+            <span className="mini-label">Select upcoming over · Innings {currentInnings}</span>
             <div className="pill-row">
               {eligibleOvers.map((o) => {
                 const picked = myPredictions.find(
@@ -152,8 +158,8 @@ export default function PredictTab({ match, balls }) {
             </div>
             {ballsLeftInCurrent > 0 && (
               <p className="muted-sm">
-                Current over ends in <strong>{ballsLeftInCurrent}</strong> legal ball
-                {ballsLeftInCurrent === 1 ? '' : 's'}. Predictions lock once an over starts.
+                Locks in <strong>{ballsLeftInCurrent}</strong> legal ball
+                {ballsLeftInCurrent === 1 ? '' : 's'} when the next over begins.
               </p>
             )}
           </div>
@@ -169,28 +175,48 @@ export default function PredictTab({ match, balls }) {
             </div>
           )}
 
-          {existingForSelected ? (
-            <div className="pred-confirm" role="status">
-              <strong>Your prediction for Over {selectedOver + 1}:</strong>{' '}
-              <span className="bucket-badge">{existingForSelected.bucket}</span>
-              {existingForSelected.scored && (
-                <span className="pts-badge">+{existingForSelected.points} pts</span>
-              )}
+          {hasStarted && !existingForSelected && (
+            <div className="locked-banner" role="status">
+              Over {selectedOver + 1} is locked — pick a later over above.
             </div>
-          ) : (
-            <div className="bucket-grid" role="group" aria-label="Prediction run buckets">
-              {BUCKETS.map((b) => (
+          )}
+
+          <div className="bucket-grid" role="group" aria-label="Prediction run buckets">
+            {BUCKETS.map((b) => {
+              const isSelected = existingForSelected?.bucket === b.id;
+              const isLocked = Boolean(existingForSelected) || hasStarted;
+              return (
                 <button
                   key={b.id}
                   type="button"
-                  className="bucket-btn"
-                  disabled={submitting || hasStarted}
+                  className={`bucket-btn ${b.tone} ${isSelected ? 'is-selected' : ''} ${isLocked && !isSelected ? 'is-locked' : ''}`}
+                  disabled={submitting || isLocked}
+                  aria-pressed={isSelected}
                   onClick={() => submitBucket(b.id)}
                 >
                   <strong>{b.label}</strong>
-                  <span>{b.hint}</span>
+                  <span>
+                    {isSelected
+                      ? existingForSelected.scored
+                        ? getResultBadge(existingForSelected).label
+                        : 'Locked in ✓'
+                      : hasStarted
+                        ? 'Locked'
+                        : b.hint}
+                  </span>
                 </button>
-              ))}
+              );
+            })}
+          </div>
+
+          {existingForSelected && (
+            <div className={`pred-confirm ${getResultBadge(existingForSelected).cls}`} role="status">
+              <strong>
+                Over {selectedOver + 1}: {existingForSelected.bucket} runs
+              </strong>
+              <span className={`result-chip ${getResultBadge(existingForSelected).cls}`}>
+                {getResultBadge(existingForSelected).label}
+              </span>
             </div>
           )}
         </>
@@ -206,16 +232,17 @@ export default function PredictTab({ match, balls }) {
             <p className="mini-muted">No predictions submitted for this match yet.</p>
           ) : (
             <ul className="pred-list">
-              {myPredictions.map((p) => (
-                <li key={p.id}>
-                  <span>
-                    Inn {p.innings} · Over {p.over + 1} · <strong>{p.bucket}</strong>
-                  </span>
-                  <span className={p.scored ? 'pts-badge' : 'pill-subtle'}>
-                    {p.scored ? `${p.points} pts` : 'Pending'}
-                  </span>
-                </li>
-              ))}
+              {myPredictions.map((p) => {
+                const badge = getResultBadge(p);
+                return (
+                  <li key={p.id} className={`pred-row ${badge.cls}`}>
+                    <span>
+                      Inn {p.innings} · Over {p.over + 1} · <strong>{p.bucket}</strong>
+                    </span>
+                    <span className={`result-chip ${badge.cls}`}>{badge.label}</span>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

@@ -34,14 +34,23 @@ export default function AuthView({ mode = 'login' }) {
   return (
     <main className="auth-page">
       <div className="auth-card">
-        <Link to="/" className="back-link">
-          ← Back to live match
-        </Link>
-        <h1>{isSignup ? 'Create fan account' : 'Sign in to Krikbuzz Live'}</h1>
+        <div className="auth-brand-row">
+          <Link to="/" className="brand-wordmark">
+            <span className="brand-white">KRIKBUZZ</span>{' '}
+            <span className="brand-green">LIVE</span>
+          </Link>
+          <Link to="/" className="back-link">
+            ← Live match
+          </Link>
+        </div>
+
+        <h1 className="stadium-heading auth-heading">
+          {isSignup ? 'Join the stadium' : 'Sign in'}
+        </h1>
         <p className="muted-sm">
           {isSignup
-            ? 'Predict overs, climb the leaderboard, chat with fans, and ask the match.'
-            : 'Welcome back. Sign in to join predictions, fan chat, and Ask the Match.'}
+            ? 'Predict overs, climb the podium, chat with fans, and ask the match.'
+            : 'Welcome back. Sign in to join predictions, fan chat, and the leaderboard.'}
         </p>
 
         {error && (
@@ -97,7 +106,7 @@ export default function AuthView({ mode = 'login' }) {
                 ? 'Creating account...'
                 : 'Signing in...'
               : isSignup
-                ? 'Sign up'
+                ? 'Create account'
                 : 'Sign in'}
           </button>
         </form>

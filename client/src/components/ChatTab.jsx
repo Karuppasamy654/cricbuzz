@@ -38,7 +38,6 @@ export default function ChatTab({ matchId, messages, loading, error, onRetry, on
     setUnreadBelow(false);
   }
 
-  // Smart auto-scroll: respects the user's reading position.
   useEffect(() => {
     if (messages.length === 0) return;
     if (nearBottomRef.current) {
@@ -81,9 +80,9 @@ export default function ChatTab({ matchId, messages, loading, error, onRetry, on
   }
 
   return (
-    <div className="panel chat-panel">
+    <div className="panel fanzone-panel chat-panel">
       <div className="panel-header">
-        <h2>Fan chat</h2>
+        <h2 className="stadium-heading">Match chat</h2>
         <span className="pill-subtle">5 msgs / 10s · Moderated</span>
       </div>
 
@@ -116,12 +115,12 @@ export default function ChatTab({ matchId, messages, loading, error, onRetry, on
               const isMine = user && m.userId === user.id;
               return (
                 <li key={m.id} className={`chat-item ${isMine ? 'mine' : ''}`}>
-                  <span className="row-avatar sm" aria-hidden="true">
+                  <span className={`row-avatar sm ${isMine ? 'avatar-mine' : ''}`} aria-hidden="true">
                     {getInitials(m.userName)}
                   </span>
                   <div className="chat-bubble">
                     <div className="chat-meta">
-                      <strong>{m.userName}</strong>
+                      <strong>{isMine ? 'You' : m.userName}</strong>
                       <span>{formatTimestamp(m.createdAt)}</span>
                     </div>
                     {/* Rendered strictly as JSX text node — never dangerouslySetInnerHTML. */}
@@ -159,7 +158,7 @@ export default function ChatTab({ matchId, messages, loading, error, onRetry, on
             maxLength={500}
             disabled={sending}
           />
-          <button type="submit" className="btn-primary btn-sm" disabled={sending || !text.trim()}>
+          <button type="submit" className="btn-primary" disabled={sending || !text.trim()}>
             {sending ? 'Sending...' : 'Send'}
           </button>
         </form>

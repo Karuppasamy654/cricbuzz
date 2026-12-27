@@ -1,35 +1,152 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { getBallChip } from '../utils/ballFormat.js';
-import { getTeamInitials, getTeamPair } from '../utils/teamTheme.js';
+import { getTeamInitials } from '../utils/teamTheme.js';
 import CricketGround from './CricketGround.jsx';
 import PressureMeter from './PressureMeter.jsx';
 import PushToggle from './PushToggle.jsx';
 import RollingScore from './RollingScore.jsx';
-import TeamCrest from './TeamCrest.jsx';
 
 const STATUS_LABEL = {
-  connected: 'Live',
-  reconnecting: 'Reconnecting',
-  offline: 'Offline'
+  connected: 'LIVE',
+  reconnecting: 'RECONNECTING',
+  offline: 'OFFLINE'
 };
 
-export default function ScoreboardHeader({
-  headerRef = null,
+/**
+ * Top bar matching the mockup ("KRIKBUZZ LIVE" + pill LIVE badge + controls).
+ */
+export function StadiumTopbar({
   matches,
   activeMatchId,
   onSelectMatch,
-  match,
-  recentBalls,
   wsStatus,
   online,
   replayGap = null,
   recoveredNotice = null,
-  lastLiveBallSeq = null,
   theme,
   onToggleTheme,
   user,
   onLogout
+}) {
+  const badgeKey = !online ? 'offline' : wsStatus;
+
+  return (
+    <div className={`stadium-topbar-wrap ${badgeKey !== 'connected' ? 'lights-dimmed' : ''}`}>
+      <div className="topbar">
+        <div className="brand-group">
+          <Link to="/" className="brand-wordmark">
+            <span className="brand-white">KRIKBUZZ</span>{' '}
+            <span className="brand-green">LIVE</span>
+          </Link>
+        </div>
+
+        <div className="topbar-actions">
+          <span
+            className={`live-pill pill-${badgeKey}`}
+            role="status"
+            aria-label={`Connection status: ${STATUS_LABEL[badgeKey] || 'OFFLINE'}`}
+          >
+            {STATUS_LABEL[badgeKey] || 'OFFLINE'}
+          </span>
+          <PushToggle matchId={activeMatchId} />
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onToggleTheme}
+            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+          >
+            {theme === 'dark' ? '☀' : '☾'}
+          </button>
+
+          {user ? (
+            <div className="user-pill">
+              <span className="user-avatar" aria-hidden="true">
+                {getTeamInitials(user.name, 'U')}
+              </span>
+              <span className="user-name">{user.name}</span>
+              <button type="button" className="btn-ghost btn-sm" onClick={onLogout}>
+                Logout
+              </button>
+            </div>
+          ) : (
+            <Link to="/login" className="btn-login-pill">
+              Login
+            </Link>
+          )}
+        </div>
+      </div>
+
+      {matches.length > 1 && (
+        <div className="match-switcher" role="group" aria-label="Select match">
+          {matches.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={`match-pill ${m.id === activeMatchId ? 'active' : ''}`}
+              onClick={() => onSelectMatch(m.id)}
+              aria-pressed={m.id === activeMatchId}
+            >
+              <span>
+                {m.teams?.teamAShort} vs {m.teams?.teamBShort}
+              </span>
+              <span className={`pill-status ${m.status}`}>{m.status}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {!online && (
+        <div className="offline-banner" role="alert">
+          You are offline — showing the last cached scorecard.
+        </div>
+      )}
+
+      {online && wsStatus === 'reconnecting' && (
+        <div className="reconnect-banner" role="status" aria-live="polite">
+          Reconnecting to live stadium feed...
+        </div>
+      )}
+
+      {recoveredNotice && recoveredNotice.count > 0 && (
+        <div className="recovered-banner" role="status" aria-live="polite">
+          Recovered {recoveredNotice.count} {recoveredNotice.count === 1 ? 'ball' : 'balls'}
+        </div>
+      )}
+
+      {replayGap && (
+        <div className="replay-gap-banner" role="alert">
+          {replayGap.message ||
+            `Complete replay is unavailable. Earliest retained sequence: #${replayGap.earliestAvailableSeq}.`}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Full Live Hero Scoreboard column matching "Live match.png":
+ * gradient score banner, animated oval ground, colourful ball chips,
+ * #171a4a batter/bowler card, and two-tone win estimate bar.
+ */
+export default function ScoreboardHeader({
+  headerRef = null,
+  matches = [],
+  activeMatchId,
+  onSelectMatch = () => {},
+  match,
+  recentBalls = [],
+  wsStatus = 'connected',
+  online = true,
+  replayGap = null,
+  recoveredNotice = null,
+  lastLiveBallSeq = null,
+  theme = 'dark',
+  onToggleTheme = () => {},
+  user = null,
+  onLogout = () => {},
+  includeTopbar = true
 }) {
   const scorecard = match?.scorecard;
   const teams = match?.teams;
@@ -38,10 +155,6 @@ export default function ScoreboardHeader({
     activeInnings === 2 ? teams?.innings2Team || teams?.teamB : teams?.innings1Team || teams?.teamA;
   const bowlingTeam =
     activeInnings === 2 ? teams?.innings1Team || teams?.teamA : teams?.innings2Team || teams?.teamB;
-
-  const teamColors = getTeamPair(teams?.teamA, teams?.teamB);
-  const battingPalette = battingTeam === teams?.teamB ? teamColors.teamB : teamColors.teamA;
-  const bowlingPalette = battingTeam === teams?.teamB ? teamColors.teamA : teamColors.teamB;
 
   const badgeKey = !online ? 'offline' : wsStatus;
   const lightsDimmed = badgeKey !== 'connected';
@@ -56,8 +169,6 @@ export default function ScoreboardHeader({
           ? 'four'
           : null
     : null;
-  const eventLabel =
-    eventKind === 'wicket' ? 'WICKET!' : eventKind === 'six' ? 'SIX!' : eventKind === 'four' ? 'FOUR!' : null;
 
   const prevMatchIdRef = useRef(activeMatchId);
   const prevLastSeqRef = useRef(lastBall?.seq ?? null);
@@ -105,7 +216,6 @@ export default function ScoreboardHeader({
 
   const isNewHeroEvent = Boolean(eventKind && lastBall && flashSeq === lastBall.seq);
 
-  // Compute chase line strictly from authoritative backend scorecard figures.
   const totalBalls = Math.max(6, Number(match?.format || 20) * 6);
   const legalBalls = Number(scorecard?.legalBalls ?? 0);
   const ballsLeft = Math.max(0, totalBalls - legalBalls);
@@ -123,303 +233,143 @@ export default function ScoreboardHeader({
     ? scorecard.bowlers?.find((x) => x.name === scorecard.currentBowler)
     : null;
 
-  const isDark = theme !== 'light';
-  const batBarColor = isDark ? battingPalette.primary : battingPalette.primaryLight;
-  const bowlBarColor = isDark ? bowlingPalette.primary : bowlingPalette.primaryLight;
-
   return (
     <header
       ref={headerRef}
       className={`scoreboard-header ${lightsDimmed ? 'lights-dimmed' : ''}`}
-      style={{
-        '--team-a-primary': isDark ? teamColors.teamA.primary : teamColors.teamA.primaryLight,
-        '--team-a-secondary': isDark ? teamColors.teamA.secondary : teamColors.teamA.secondaryLight,
-        '--team-b-primary': isDark ? teamColors.teamB.primary : teamColors.teamB.primaryLight,
-        '--team-b-secondary': isDark ? teamColors.teamB.secondary : teamColors.teamB.secondaryLight,
-        '--batting-accent': batBarColor,
-        '--bowling-accent': bowlBarColor
-      }}
     >
-      <div className="topbar">
-        <div className="brand-group">
-          <Link to="/" className="brand">
-            <span className="brand-mark" aria-hidden="true">
-              <span className="brand-dot" />
-            </span>
-            <span>
-              Krikbuzz <span className="brand-accent">Live</span>
-            </span>
-          </Link>
-          <span
-            className={`conn-badge conn-${badgeKey}`}
-            role="status"
-            aria-label={`Connection status: ${STATUS_LABEL[badgeKey] || 'Offline'}`}
-          >
-            <span className="conn-dot" aria-hidden="true" />
-            {STATUS_LABEL[badgeKey] || 'Offline'}
-          </span>
-        </div>
-
-        <div className="topbar-actions">
-          <PushToggle matchId={activeMatchId} />
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleTheme}
-            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-          >
-            {theme === 'dark' ? '☀' : '☾'}
-          </button>
-
-          {user ? (
-            <div className="user-pill">
-              <span className="user-avatar" aria-hidden="true">
-                {getTeamInitials(user.name, 'U')}
-              </span>
-              <span className="user-name">{user.name}</span>
-              <button type="button" className="btn-ghost btn-sm" onClick={onLogout}>
-                Logout
-              </button>
-            </div>
-          ) : (
-            <Link to="/login" className="btn-primary btn-sm">
-              Login
-            </Link>
-          )}
-        </div>
-      </div>
-
-      {matches.length > 1 && (
-        <div className="match-switcher" role="group" aria-label="Select match">
-          {matches.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              className={`match-pill ${m.id === activeMatchId ? 'active' : ''}`}
-              onClick={() => onSelectMatch(m.id)}
-              aria-pressed={m.id === activeMatchId}
-            >
-              <span>
-                {m.teams?.teamAShort} vs {m.teams?.teamBShort}
-              </span>
-              <span className={`pill-status ${m.status}`}>{m.status}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {!online && (
-        <div className="offline-banner" role="alert">
-          You are offline — showing the last cached scorecard.
-        </div>
-      )}
-
-      {online && wsStatus === 'reconnecting' && (
-        <div className="reconnect-banner" role="status" aria-live="polite">
-          Reconnecting to stadium feed — floodlights dimmed until synced.
-        </div>
-      )}
-
-      {recoveredNotice && recoveredNotice.count > 0 && (
-        <div className="recovered-banner" role="status" aria-live="polite">
-          Recovered {recoveredNotice.count} {recoveredNotice.count === 1 ? 'ball' : 'balls'}
-        </div>
-      )}
-
-      {replayGap && (
-        <div className="replay-gap-banner" role="alert">
-          {replayGap.message ||
-            `Complete replay is unavailable. Earliest retained sequence: #${replayGap.earliestAvailableSeq}.`}
-        </div>
+      {includeTopbar && (
+        <StadiumTopbar
+          matches={matches}
+          activeMatchId={activeMatchId}
+          onSelectMatch={onSelectMatch}
+          wsStatus={wsStatus}
+          online={online}
+          replayGap={replayGap}
+          recoveredNotice={recoveredNotice}
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+          user={user}
+          onLogout={onLogout}
+        />
       )}
 
       {match && scorecard ? (
-        <div className={`score-card ${isNewHeroEvent ? `hero-flash-${eventKind}` : ''}`}>
-          {/* Split team-colour banner */}
-          <div className="team-split-banner">
-            <div className="team-side side-a">
-              <TeamCrest
-                name={teams?.teamA}
-                shortCode={teams?.teamAShort}
-                palette={teamColors.teamA}
-                size={32}
-                side="a"
-              />
-              <div className="team-side-text">
-                <span className="team-side-code">{teams?.teamAShort || getTeamInitials(teams?.teamA)}</span>
-                <span className="team-side-name">{teams?.teamA}</span>
-              </div>
+        <div className="live-hero-stack">
+          {/* Gradient Score Banner Card matching mockup */}
+          <div className={`score-card ${isNewHeroEvent ? `hero-flash-${eventKind}` : ''}`}>
+            <div className="score-banner-teams">
+              <span className="batting-team-lg">{battingTeam}</span>
+              <span className="bowling-team-vs">vs {bowlingTeam}</span>
             </div>
 
-            <div className="banner-center-meta">
-              <span className={`status-text ${match.status === 'live' ? 'is-live' : ''}`}>
-                {match.status?.toUpperCase()}
-              </span>
-              <span className="format-pill">
-                T{match.format} · INN {activeInnings}
-              </span>
+            <div className="score-banner-main">
+              <RollingScore
+                value={`${scorecard.runs}/${scorecard.wickets}`}
+                animate={hasHydratedBall}
+                matchId={activeMatchId}
+                className="score-giant"
+              />
+              <span className="score-ov-inline">{scorecard.overs} ov</span>
             </div>
 
-            <div className="team-side side-b">
-              <div className="team-side-text align-right">
-                <span className="team-side-code">{teams?.teamBShort || getTeamInitials(teams?.teamB)}</span>
-                <span className="team-side-name">{teams?.teamB}</span>
-              </div>
-              <TeamCrest
-                name={teams?.teamB}
-                shortCode={teams?.teamBShort}
-                palette={teamColors.teamB}
-                size={32}
-                side="b"
-              />
-            </div>
+            {showChaseLine ? (
+              <p className="chase-headline" role="status" aria-live="polite">
+                NEED {runsNeeded} FROM {ballsLeft} BALLS
+              </p>
+            ) : match.resultText ? (
+              <p className="chase-headline is-result">{match.resultText.toUpperCase()}</p>
+            ) : (
+              <p className="score-meta-row">
+                CRR <strong>{scorecard.runRate}</strong>
+                {scorecard.target !== null && scorecard.target !== undefined && (
+                  <>
+                    {' '}· TARGET <strong>{scorecard.target}</strong>
+                  </>
+                )}
+                {scorecard.requiredRunRate !== null && scorecard.requiredRunRate !== undefined && (
+                  <>
+                    {' '}· RRR <strong>{scorecard.requiredRunRate}</strong>
+                  </>
+                )}
+                <span className="inn-badge">
+                  T{match.format} · INN {activeInnings}
+                </span>
+              </p>
+            )}
           </div>
 
-          {/* Responsive hero grid: scoreboard info + signature top-down cricket ground */}
-          <div className="hero-grid">
-            <div className="hero-scoreboard-col">
-              <div className="score-main-row">
-                <div className="score-hero-left">
-                  <div className="score-line">
-                    <span className="batting-team">{battingTeam}</span>
-                    <RollingScore
-                      value={`${scorecard.runs}/${scorecard.wickets}`}
-                      animate={hasHydratedBall}
-                      matchId={activeMatchId}
-                      className="score-big"
-                    />
-                    <span className="score-overs">({scorecard.overs})</span>
-                    {eventLabel && (
-                      <span
-                        key={`evt-${lastBall.seq}`}
-                        className={`hero-event-pill evt-${eventKind}`}
-                      >
-                        {eventLabel}
-                      </span>
-                    )}
-                  </div>
+          {/* Signature Bold Oval Cricket Ground */}
+          <CricketGround
+            ball={lastBall}
+            matchId={activeMatchId}
+            liveEventSeq={lastLiveBallSeq}
+            isDimmed={lightsDimmed}
+            scorecard={scorecard}
+            formatOvers={match.format}
+          />
 
-                  {showChaseLine && (
-                    <p className="chase-line" role="status" aria-live="polite">
-                      Need <strong>{runsNeeded}</strong> {runsNeeded === 1 ? 'run' : 'runs'} from{' '}
-                      <strong>{ballsLeft}</strong> {ballsLeft === 1 ? 'ball' : 'balls'}
-                    </p>
-                  )}
-
-                  <p className="score-sub">
-                    CRR <strong>{scorecard.runRate}</strong>
-                    {scorecard.target !== null && scorecard.target !== undefined && (
-                      <>
-                        {' '}· Target <strong>{scorecard.target}</strong>
-                      </>
-                    )}
-                    {scorecard.requiredRunRate !== null && scorecard.requiredRunRate !== undefined && (
-                      <>
-                        {' '}· RRR <strong>{scorecard.requiredRunRate}</strong>
-                      </>
-                    )}
-                  </p>
-                  {match.resultText && <p className="result-banner">{match.resultText}</p>}
-                </div>
-
-                {scorecard.innings1 && activeInnings === 2 && (
-                  <div className="inn1-chip">
-                    <span>1st Inn</span>
-                    <strong>
-                      {scorecard.innings1.runs}/{scorecard.innings1.wickets}
-                    </strong>
-                    <span>({scorecard.innings1.overs})</span>
-                  </div>
-                )}
+          {/* Colourful Ball Chips Row */}
+          {recentBalls.length > 0 && (
+            <div className="over-strip" aria-label="Recent deliveries">
+              <div className="chip-row">
+                {recentBalls.slice(-9).map((b) => {
+                  const chip = getBallChip(b);
+                  return (
+                    <span
+                      key={b.seq}
+                      className={`ball-chip chip-${chip.kind} ${hasHydratedBall && b.seq === lastBall?.seq ? 'chip-slide-in' : ''}`}
+                      title={`Seq ${b.seq}: ${b.over}.${b.ballInOver} (${chip.label})`}
+                    >
+                      {chip.label}
+                    </span>
+                  );
+                })}
               </div>
+            </div>
+          )}
 
-              {/* Dedicated batter & bowler cards */}
-              <div className="players-grid">
-                <div className="player-card batting-card">
-                  <span className="mini-label">At the crease</span>
-                  {scorecard.currentBatters && scorecard.currentBatters.length > 0 ? (
-                    <div className="player-list">
-                      {scorecard.currentBatters.map((b, idx) => (
-                        <span key={b.name} className="player-row">
-                          <span className="player-name">
-                            {idx === 0 && <span className="striker-dot" aria-hidden="true" />}
-                            {b.name}
-                          </span>
-                          <span className="player-stat">
-                            <strong>{b.runs}</strong>
-                            <span className="player-muted">({b.balls})</span>
-                          </span>
-                        </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="mini-muted">Waiting for first ball</span>
-                  )}
-                </div>
-
-                <div className="player-card bowling-card">
-                  <span className="mini-label">Bowling</span>
-                  {scorecard.currentBowler ? (
-                    <div className="player-list">
-                      <span className="player-row">
-                        <span className="player-name">{scorecard.currentBowler}</span>
-                        {activeBowlerStats ? (
-                          <span className="player-stat">
-                            <strong>
-                              {activeBowlerStats.wickets}/{activeBowlerStats.runs}
-                            </strong>
-                            <span className="player-muted">({activeBowlerStats.overs})</span>
-                          </span>
-                        ) : null}
-                      </span>
-                    </div>
-                  ) : (
-                    <span className="mini-muted">—</span>
-                  )}
-                </div>
-              </div>
-
-              {recentBalls.length > 0 && (
-                <div className="over-strip" aria-label="Recent deliveries">
-                  <span className="strip-label">Recent</span>
-                  <div className="chip-row">
-                    {recentBalls.slice(-10).map((b) => {
-                      const chip = getBallChip(b);
-                      return (
-                        <span
-                          key={b.seq}
-                          className={`ball-chip chip-${chip.kind} ${hasHydratedBall && b.seq === lastBall?.seq ? 'chip-slide-in' : ''}`}
-                          title={`Seq ${b.seq}: ${b.over}.${b.ballInOver} (${chip.label})`}
-                        >
-                          {chip.label}
-                        </span>
-                      );
-                    })}
-                  </div>
-                </div>
+          {/* Sleek #171a4a Batter & Bowler Card matching mockup */}
+          <div className="creases-card">
+            <div className="batters-pair">
+              {scorecard.currentBatters && scorecard.currentBatters.length > 0 ? (
+                scorecard.currentBatters.map((b, idx) => (
+                  <span key={b.name} className="batter-inline">
+                    {idx === 0 && <span className="striker-dot" aria-hidden="true" />}
+                    <span className="batter-nm">{b.name}</span>{' '}
+                    <strong>{b.runs}</strong>{' '}
+                    <span className="batter-balls">({b.balls})</span>
+                  </span>
+                ))
+              ) : (
+                <span className="mini-muted">Waiting for first ball</span>
               )}
             </div>
 
-            <div className="hero-ground-col">
-              <CricketGround
-                ball={lastBall}
-                matchId={activeMatchId}
-                liveEventSeq={lastLiveBallSeq}
-                isDimmed={lightsDimmed}
-                battingPalette={battingPalette}
-                bowlingPalette={bowlingPalette}
-              />
-            </div>
+            {scorecard.currentBowler && (
+              <div className="bowler-inline">
+                <span className="bowler-tag">Bowling</span>
+                <span className="bowler-nm">{scorecard.currentBowler}</span>
+                {activeBowlerStats && (
+                  <span className="bowler-fig">
+                    <strong>
+                      {activeBowlerStats.wickets}/{activeBowlerStats.runs}
+                    </strong>{' '}
+                    ({activeBowlerStats.overs})
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
+          {/* Two-tone Model Win Estimate Bar */}
           <PressureMeter
             scorecard={scorecard}
             formatOvers={match.format}
             battingTeamName={battingTeam}
             bowlingTeamName={bowlingTeam}
-            battingColor={batBarColor}
-            bowlingColor={bowlBarColor}
+            battingColor="#3dff9a"
+            bowlingColor="#ff6fb5"
           />
         </div>
       ) : (
