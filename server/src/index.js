@@ -40,9 +40,11 @@ async function main() {
     multiInstance: config.MULTI_INSTANCE
   });
 
+  let wsHub = null;
   const stopPredictionScorer = startPredictionScorer();
   const commentaryWorker = startCommentaryWorker({
-    timeoutMs: config.LLM_TIMEOUT_COMMENTARY_MS
+    timeoutMs: config.LLM_TIMEOUT_COMMENTARY_MS,
+    getViewerCount: (matchId) => wsHub?.getClientCount(matchId) ?? 0
   });
   const stopSummaryWorker = startSummaryWorker({
     timeoutMs: config.LLM_TIMEOUT_ASK_MS
@@ -65,7 +67,7 @@ async function main() {
 
   const app = createApp();
   const server = http.createServer(app);
-  const wsHub = attachWebSocketHub(server);
+  wsHub = attachWebSocketHub(server);
 
   server.listen(config.PORT, '0.0.0.0', () => {
     logger.info('Krikbuzz Live server started', {

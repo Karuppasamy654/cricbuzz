@@ -59,12 +59,18 @@ const envSchema = z
     GEMINI_API_KEY: z.string().optional(),
     GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
     GROQ_API_KEY: z.string().optional(),
-    GROQ_MODEL: z.string().default('llama-3.1-8b-instant'),
+    GROQ_MODEL: z.string().default('openai/gpt-oss-20b'),
     COMMENTARY_KEY_MOMENTS_ONLY: z
       .string()
       .optional()
       .transform((v) => v === 'true'),
     COMMENTARY_AI_PER_MINUTE: z.coerce.number().int().min(0).max(120).default(12),
+    COMMENTARY_BATCH_SIZE: z.coerce.number().int().min(1).max(20).default(12),
+    COMMENTARY_BATCH_WAIT_MS: z.coerce.number().int().min(0).max(60000).default(0),
+    COMMENTARY_PER_OVER: z
+      .string()
+      .optional()
+      .transform((v) => v !== 'false'),
     LLM_TIMEOUT_COMMENTARY_MS: z.coerce.number().int().min(500).default(3000),
     LLM_TIMEOUT_ASK_MS: z.coerce.number().int().min(500).default(6000),
     LLM_TIMEOUT_MODERATION_MS: z.coerce.number().int().min(500).default(3000)

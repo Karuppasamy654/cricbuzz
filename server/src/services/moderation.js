@@ -90,9 +90,16 @@ export async function runModerationPipeline(rawText, options = {}) {
 
   try {
     const raw = await withTimeout(aiModerator(text, timeoutMs), timeoutMs, 'Moderation LLM');
+    const providerUsed =
+      raw && typeof raw === 'object' && raw.__provider
+        ? raw.__provider
+        : options.aiModerator
+          ? 'custom'
+          : 'gemini';
     const parsed = aiModerationSchema.safeParse(raw);
     if (!parsed.success) {
       logger.warn('AI moderation returned invalid shape; applying fail-safe policy', {
+        provider: providerUsed,
         failMode,
         issues: parsed.error.issues.length
       });
@@ -101,12 +108,14 @@ export async function runModerationPipeline(rawText, options = {}) {
           allowed: false,
           reason: 'AI moderation returned an invalid response',
           stage: 'ai_fail_closed',
+          provider: 'none',
           fallback: true
         };
       }
-      return { allowed: true, reason: null, stage: 'ai_fallback_allow', fallback: true };
+      return { allowed: true, reason: null, stage: 'ai_fallback_allow', provider: 'local', fallback: true };
     }
 
+    logger.info('Moderation answered', { provider: providerUsed, allowed: parsed.data.allowed });
     if (!parsed.data.allowed) {
       return {
         allowed: false,

@@ -28,6 +28,14 @@ services:
         value: Match Admin
       - key: GEMINI_MODEL
         value: gemini-3.8-flash
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: COMMENTARY_BATCH_SIZE
+        value: "12"
+      - key: COMMENTARY_BATCH_WAIT_MS
+        value: "0"
+      - key: COMMENTARY_PER_OVER
+        value: "true"
       - key: LLM_TIMEOUT_COMMENTARY_MS
         value: "3000"
       - key: LLM_TIMEOUT_ASK_MS
@@ -46,4 +54,6 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
         sync: false

@@ -5,10 +5,12 @@ import {
   validateNumericalClaims
 } from '../ai/facts.js';
 import {
-  callGeminiText,
+  callLlmWithMeta,
+  hasActiveHighPriorityRequests,
   hasAvailableLlmProvider,
   isGeminiCoolingDown,
-  resetGeminiCooldown,
+  isGroqCoolingDown,
+  resetAllLlmCooldowns,
   triggerGeminiCooldown,
   withTimeout
 } from '../ai/llm.js';
@@ -107,11 +109,13 @@ export function buildTemplateCommentary(ball, score = null, lang = 'en') {
 }
 
 function defaultCommentaryProvider({ prompt, timeoutMs }) {
-  return callGeminiText({
+  return callLlmWithMeta({
     systemInstruction:
       'You are a concise cricket commentator. Write EXACTLY ONE short exciting line using ONLY the facts provided. Do NOT invent player names, venues, career stats, or any number not explicitly in the input facts.',
     prompt,
-    timeoutMs
+    timeoutMs,
+    task: 'commentary',
+    priority: 'low'
   });
 }
 
@@ -155,26 +159,31 @@ export async function generateCommentaryLine({
   const llmFn = provider || defaultCommentaryProvider;
 
   try {
-    const raw = await withTimeout(
+    const res = await withTimeout(
       llmFn({ prompt, lang: safeLang, facts: factData, timeoutMs: effectiveTimeout }),
       effectiveTimeout,
       'Commentary LLM'
     );
+    const raw = res && typeof res === 'object' && 'text' in res ? res.text : res;
+    const providerUsed =
+      res && typeof res === 'object' && res.provider ? res.provider : provider ? 'custom' : 'gemini';
     const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
     if (!cleaned) {
-      return { text: template, lang: safeLang, source: 'template', reason: 'empty_output' };
+      return { text: template, lang: safeLang, source: 'template', provider: 'template', reason: 'empty_output' };
     }
 
     const check = validateNumericalClaims(cleaned, allowedNumbers);
     if (!check.valid) {
       logger.warn('Rejected AI commentary with unexpected numbers; using template', {
         seq: ball.seq,
+        provider: providerUsed,
         unexpectedNumbers: check.unexpectedNumbers
       });
       return {
         text: template,
         lang: safeLang,
         source: 'template',
+        provider: 'template',
         reason: 'invalid_numbers'
       };
     }
@@ -183,17 +192,20 @@ export async function generateCommentaryLine({
     if (!entityCheck.valid) {
       logger.warn('Rejected AI commentary with unexpected entities; using template', {
         seq: ball.seq,
+        provider: providerUsed,
         unexpectedEntities: entityCheck.unexpectedEntities
       });
       return {
         text: template,
         lang: safeLang,
         source: 'template',
+        provider: 'template',
         reason: 'invalid_entities'
       };
     }
 
-    return { text: cleaned, lang: safeLang, source: 'ai', reason: null };
+    logger.info('Commentary answered', { seq: ball.seq, lang: safeLang, source: 'ai', provider: providerUsed });
+    return { text: cleaned, lang: safeLang, source: 'ai', provider: providerUsed, reason: null };
   } catch (err) {
     const status = err && typeof err === 'object' ? err.status : undefined;
     logger.warn('AI commentary failed or timed out; using template fallback', {
@@ -217,7 +229,7 @@ export async function generateCommentaryLine({
  * Resets the shared HTTP 429 cooldown state (used by tests for isolation).
  */
 export function resetCommentaryCooldown() {
-  resetGeminiCooldown();
+  resetAllLlmCooldowns();
 }
 
 /**
@@ -305,12 +317,14 @@ function buildBallFactData(ball, score = null) {
 }
 
 function defaultBatchCommentaryProvider({ prompt, timeoutMs }) {
-  return callGeminiText({
+  return callLlmWithMeta({
     systemInstruction:
       'You are a concise cricket commentator. Return ONLY a strict JSON object mapping each delivery "seq" string to EXACTLY ONE short exciting line using ONLY that delivery\'s facts. Never invent player names, venues, career stats, or numbers not present in that delivery\'s facts.',
     prompt,
     timeoutMs,
-    jsonMode: true
+    jsonMode: true,
+    task: 'commentary_batch',
+    priority: 'low'
   });
 }
 
@@ -386,11 +400,14 @@ export async function generateBatchedCommentary({
 
   const llmFn = batchProvider || defaultBatchCommentaryProvider;
   try {
-    const raw = await withTimeout(
+    const res = await withTimeout(
       llmFn({ prompt, lang: safeLang, items: prepared.map((p) => ({ seq: p.seq, facts: p.facts })), timeoutMs: effectiveTimeout }),
       effectiveTimeout,
       'Batched Commentary LLM'
     );
+    const raw = res && typeof res === 'object' && 'text' in res ? res.text : res;
+    const providerUsed =
+      res && typeof res === 'object' && res.provider ? res.provider : batchProvider ? 'custom' : 'gemini';
     const map = parseBatchJson(raw);
     if (!map) {
       return prepared.map((p) => ({
@@ -398,33 +415,43 @@ export async function generateBatchedCommentary({
         text: p.template,
         lang: safeLang,
         source: 'template',
+        provider: 'template',
         reason: 'invalid_json'
       }));
     }
 
-    return prepared.map((p) => {
+    const mapped = prepared.map((p) => {
       const candidate = String(map[String(p.seq)] || '').replace(/\s+/g, ' ').trim();
       if (!candidate) {
-        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', reason: 'missing_item' };
+        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', provider: 'template', reason: 'missing_item' };
       }
       const numCheck = validateNumericalClaims(candidate, p.allowedNumbers);
       if (!numCheck.valid) {
         logger.warn('Rejected batched AI commentary with unexpected numbers; using template', {
           seq: p.seq,
+          provider: providerUsed,
           unexpectedNumbers: numCheck.unexpectedNumbers
         });
-        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', reason: 'invalid_numbers' };
+        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', provider: 'template', reason: 'invalid_numbers' };
       }
       const entCheck = validateEntityClaims(candidate, p.allowedEntities);
       if (!entCheck.valid) {
         logger.warn('Rejected batched AI commentary with unexpected entities; using template', {
           seq: p.seq,
+          provider: providerUsed,
           unexpectedEntities: entCheck.unexpectedEntities
         });
-        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', reason: 'invalid_entities' };
+        return { seq: p.seq, text: p.template, lang: safeLang, source: 'template', provider: 'template', reason: 'invalid_entities' };
       }
-      return { seq: p.seq, text: candidate, lang: safeLang, source: 'ai', reason: null };
+      return { seq: p.seq, text: candidate, lang: safeLang, source: 'ai', provider: providerUsed, reason: null };
     });
+    logger.info('Commentary batch answered', {
+      provider: providerUsed,
+      batchSize: prepared.length,
+      aiCount: mapped.filter((m) => m.source === 'ai').length,
+      templateCount: mapped.filter((m) => m.source === 'template').length
+    });
+    return mapped;
   } catch (err) {
     const status = err && typeof err === 'object' ? err.status : undefined;
     logger.warn('Batched AI commentary failed or timed out; using template fallback', {
@@ -449,8 +476,9 @@ export class CommentaryQueue {
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? 2;
     this.maxQueueSize = options.maxQueueSize ?? 50;
-    this.batchSize = Math.max(1, Math.min(10, Number(options.batchSize) || 1));
+    this.batchSize = Math.max(1, Math.min(20, Number(options.batchSize) || 1));
     this.batchWaitMs = Math.max(0, Number(options.batchWaitMs) || 0);
+    this.flushOnOverComplete = Boolean(options.flushOnOverComplete);
     this.rateLimitCooldownMs = options.rateLimitCooldownMs;
     this.cooldownState = options.cooldownState || null;
     this.provider = options.provider;
@@ -500,7 +528,8 @@ export class CommentaryQueue {
   }
 
   enqueue({ matchId, ball, score = null, lang = 'en' }) {
-    if (isCooldownActive(this.cooldownState) && !(process.env.GROQ_API_KEY || '').trim()) {
+    const canGroq = Boolean((process.env.GROQ_API_KEY || '').trim() && !isGroqCoolingDown());
+    if (isCooldownActive(this.cooldownState) && !canGroq) {
       return this.emitTemplate({ matchId, ball, score, lang, reason: 'rate_limit_cooldown' });
     }
 
@@ -516,6 +545,32 @@ export class CommentaryQueue {
     }
 
     this.queue.push({ matchId, ball, score, lang });
+    const overComplete = Boolean(ball?.legal && ball?.ballInOver === 6);
+
+    if (this.flushOnOverComplete) {
+      // Wait cleanly until the over completes (or safety cap batchSize is reached)
+      // so commentary uses 1 LLM call per over, leaving daily quota for Ask & moderation.
+      if (overComplete || this.queue.length >= this.batchSize) {
+        if (this.batchTimer) {
+          clearTimeout(this.batchTimer);
+          this.batchTimer = null;
+        }
+        this.#drain(true);
+      } else {
+        // Show an immediate deterministic template line right away; the batched AI
+        // response replaces it in-place when the over completes.
+        this.emitTemplate({ matchId, ball, score, lang, reason: 'awaiting_over_batch' });
+        if (this.batchWaitMs > 0 && !this.batchTimer) {
+          this.batchTimer = setTimeout(() => {
+            this.batchTimer = null;
+            this.#drain(true);
+          }, this.batchWaitMs);
+          this.batchTimer.unref?.();
+        }
+      }
+      return { queued: true, fallback: false };
+    }
+
     if (this.batchSize > 1 && this.batchWaitMs > 0 && this.queue.length < this.batchSize) {
       if (!this.batchTimer) {
         this.batchTimer = setTimeout(() => {
@@ -534,8 +589,27 @@ export class CommentaryQueue {
     return { queued: true, fallback: false };
   }
 
+  flush() {
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+    this.#drain(true);
+  }
+
   #drain(allowPartial = false) {
     while (this.active < this.concurrency && this.queue.length > 0) {
+      // Yield briefly to high-priority Ask and chat moderation calls.
+      if (hasActiveHighPriorityRequests()) {
+        if (!this.batchTimer) {
+          this.batchTimer = setTimeout(() => {
+            this.batchTimer = null;
+            this.#drain(allowPartial);
+          }, 120);
+          this.batchTimer.unref?.();
+        }
+        break;
+      }
       if (this.batchSize > 1 && !allowPartial && this.queue.length < this.batchSize) break;
       const first = this.queue[0];
       // Group consecutive deliveries from the same matchId + lang into one LLM batch.
@@ -642,12 +716,14 @@ export async function getOrGenerateCommentary({
     return { seq, lang: safeLang, text: cachedText, source: 'cache', cached: true };
   }
 
-  if (isGeminiCoolingDown() && !(process.env.GROQ_API_KEY || '').trim()) {
+  const canGroq = Boolean((process.env.GROQ_API_KEY || '').trim() && !isGroqCoolingDown());
+  if (isGeminiCoolingDown() && !canGroq) {
     return {
       seq,
       lang: safeLang,
       text: buildTemplateCommentary(ball, null, safeLang),
       source: 'template',
+      provider: 'template',
       cached: false
     };
   }
@@ -658,13 +734,20 @@ export async function getOrGenerateCommentary({
     provider,
     timeoutMs
   });
-  if (generated.status === 429) {
+  if (generated.status === 429 && !(process.env.GROQ_API_KEY || '').trim()) {
     triggerGeminiCooldown({
       meta: { source: 'commentary_ondemand', matchId, seq, lang: safeLang }
     });
   }
   await defaultPersistCommentary({ matchId, seq, lang: safeLang, text: generated.text });
-  return { seq, lang: safeLang, text: generated.text, source: generated.source, cached: false };
+  return {
+    seq,
+    lang: safeLang,
+    text: generated.text,
+    source: generated.source,
+    provider: generated.provider || generated.source,
+    cached: false
+  };
 }
 
 /**
@@ -674,18 +757,23 @@ export async function getOrGenerateCommentary({
 export function startCommentaryWorker(options = {}) {
   const events = options.events || matchEvents;
   const usesSingleProviderOnly = Boolean(
-    options.provider && !options.batchProvider && options.batchSize === undefined
+    options.provider && !options.batchProvider && options.batchSize === undefined && !options.flushOnOverComplete
   );
   const envBatchSize = Number(process.env.COMMENTARY_BATCH_SIZE);
   const envBatchWaitMs = Number(process.env.COMMENTARY_BATCH_WAIT_MS);
+  const envPerOver = process.env.COMMENTARY_PER_OVER !== 'false';
+  const flushOnOverComplete = usesSingleProviderOnly
+    ? false
+    : options.flushOnOverComplete ?? envPerOver;
   const batchSize = usesSingleProviderOnly
     ? 1
-    : options.batchSize ?? (Number.isFinite(envBatchSize) && envBatchSize >= 1 ? envBatchSize : 3);
+    : options.batchSize ?? (Number.isFinite(envBatchSize) && envBatchSize >= 1 ? envBatchSize : 12);
   const batchWaitMs = usesSingleProviderOnly
     ? 0
     : options.batchWaitMs ??
-      (Number.isFinite(envBatchWaitMs) && envBatchWaitMs >= 0 ? envBatchWaitMs : 6500);
-  const worker = new CommentaryQueue({ ...options, batchSize, batchWaitMs });
+      (Number.isFinite(envBatchWaitMs) && envBatchWaitMs >= 0 ? envBatchWaitMs : 0);
+  const getViewerCount = typeof options.getViewerCount === 'function' ? options.getViewerCount : null;
+  const worker = new CommentaryQueue({ ...options, batchSize, batchWaitMs, flushOnOverComplete });
   const envKeyMoments = process.env.COMMENTARY_KEY_MOMENTS_ONLY === 'true';
   const keyMomentsOnly = options.keyMomentsOnly ?? envKeyMoments;
   const envPerMinute = Number(process.env.COMMENTARY_AI_PER_MINUTE);
@@ -698,6 +786,11 @@ export function startCommentaryWorker(options = {}) {
     const score = scorecard
       ? { runs: scorecard.runs, wickets: scorecard.wickets, overs: scorecard.overs }
       : null;
+    // Save daily LLM quota: emit instant template when zero WebSocket viewers are connected.
+    if (getViewerCount && getViewerCount(matchId) <= 0) {
+      worker.emitTemplate({ matchId, ball, score, lang: 'en', reason: 'no_viewers' });
+      return;
+    }
     const keyMoment = isKeyMomentBall(ball);
     if (keyMomentsOnly && !keyMoment) {
       worker.emitTemplate({ matchId, ball, score, lang: 'en', reason: 'routine_ball' });

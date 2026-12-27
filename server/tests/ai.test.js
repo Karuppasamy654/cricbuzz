@@ -987,4 +987,320 @@ describe('Phase 6 APIs, 15+ Golden Ask tests, Innings Summary & WS payloads', ()
       q429.stop();
     }
   });
+
+  it('uses Groq for commentary batching, Ask, and moderation when Gemini is disabled, with separate cooldowns & priority', async () => {
+    const {
+      callLlmWithMeta,
+      hasAvailableLlmProvider,
+      isGeminiCoolingDown,
+      isGroqCoolingDown,
+      resetAllLlmCooldowns,
+      runWithHighPriority,
+      triggerGeminiCooldown,
+      triggerGroqCooldown
+    } = await import('../src/ai/llm.js');
+    const { generateBatchedCommentary } = await import('../src/services/commentary.js');
+    const { defaultModerationProvider } = await import('../src/ai/llm.js');
+    const { EventEmitter } = await import('node:events');
+
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGroq = process.env.GROQ_API_KEY;
+    const prevFetch = global.fetch;
+
+    try {
+      // 1. Separate cooldowns: Gemini 429 does NOT block Groq; Groq 429 does NOT block Gemini.
+      resetAllLlmCooldowns();
+      process.env.GEMINI_API_KEY = 'fake-gemini-key';
+      process.env.GROQ_API_KEY = 'fake-groq-key';
+      resetConfigCache();
+
+      triggerGeminiCooldown({ cooldownMs: 60_000 });
+      expect(isGeminiCoolingDown()).toBe(true);
+      expect(isGroqCoolingDown()).toBe(false);
+      expect(hasAvailableLlmProvider()).toBe(true);
+
+      triggerGroqCooldown({ cooldownMs: 60_000 });
+      expect(isGroqCoolingDown()).toBe(true);
+      expect(hasAvailableLlmProvider()).toBe(false);
+
+      // 2. Gemini disabled completely -> Groq serves batched commentary, Ask, and moderation!
+      resetAllLlmCooldowns();
+      process.env.GEMINI_API_KEY = '';
+      process.env.GROQ_API_KEY = 'fake-groq-key';
+      resetConfigCache();
+
+      const groqCalls = [];
+      global.fetch = async (url, init) => {
+        const u = String(url);
+        groqCalls.push({ url: u, body: JSON.parse(init.body) });
+        if (u.includes('api.groq.com')) {
+          const userMsg = JSON.parse(init.body).messages.find((m) => m.role === 'user')?.content || '';
+          if (userMsg.includes('Moderate this fan chat message')) {
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: JSON.stringify({ allowed: false, reason: 'Abusive language' }) } }]
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          if (userMsg.includes('Return strict JSON object')) {
+            return new Response(
+              JSON.stringify({
+                choices: [{
+                  message: {
+                    content: JSON.stringify({
+                      '30': 'Aarav defends Sandeep for 0.',
+                      '31': 'FOUR! Aarav drives Sandeep for 4!'
+                    })
+                  }
+                }]
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          const factsMatch = userMsg.match(/Verified facts JSON:\n(.+)/);
+          if (factsMatch) {
+            const facts = JSON.parse(factsMatch[1]);
+            const top = facts.topBatter || {};
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: `${top.name} leads with ${top.runs} runs.` } }]
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Score updated from match facts.' } }]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected provider call to ${u}`);
+      };
+
+      // Batched commentary -> 1 Groq call covering 2 balls
+      const batchRes = await generateBatchedCommentary({
+        items: [
+          { ball: { seq: 30, over: 0, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', runsBat: 0, extras: 0, wicket: false } },
+          { ball: { seq: 31, over: 0, ballInOver: 2, batter: 'Aarav', bowler: 'Sandeep', runsBat: 4, extras: 0, wicket: false } }
+        ]
+      });
+      expect(batchRes).toHaveLength(2);
+      expect(batchRes.every((r) => r.source === 'ai' && r.provider === 'groq')).toBe(true);
+
+      // Ask -> answered by Groq
+      const askRes = await askMatch({ matchId: CLASSIC_MATCH_ID, question: 'Who is the top scorer?' });
+      expect(askRes.source).toBe('ai');
+      expect(askRes.provider).toBe('groq');
+
+      // Moderation -> blocks abuse via Groq
+      const modRes = await runModerationPipeline('friendly test msg', {
+        aiModerator: defaultModerationProvider
+      });
+      expect(modRes.allowed).toBe(false);
+      expect(modRes.stage).toBe('ai');
+      expect(groqCalls.every((c) => c.url.includes('api.groq.com'))).toBe(true);
+
+      // 3. Live failover: Gemini returns 429 -> immediately fails over to Groq on same call!
+      resetAllLlmCooldowns();
+      process.env.GEMINI_API_KEY = 'fake-gemini-key';
+      process.env.GROQ_API_KEY = 'fake-groq-key';
+      resetConfigCache();
+      global.fetch = async (url) => {
+        if (String(url).includes('generativelanguage.googleapis.com')) {
+          return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota' } }), { status: 429 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'Groq answered after 429' } }] }), { status: 200 });
+      };
+      const failover = await callLlmWithMeta({ prompt: 'hi', task: 'ask', priority: 'high' });
+      expect(failover).toEqual({ text: 'Groq answered after 429', provider: 'groq' });
+      expect(isGeminiCoolingDown()).toBe(true);
+      expect(isGroqCoolingDown()).toBe(false);
+
+      // 4. Priority: commentary queue yields while high-priority Ask/moderation runs!
+      let ranDuringHighPriority = false;
+      let releaseHigh;
+      const highGate = new Promise((r) => { releaseHigh = r; });
+      const ev = new EventEmitter();
+      const qPrio = new CommentaryQueue({
+        events: ev,
+        batchSize: 1,
+        batchWaitMs: 0,
+        persistFn: async () => {},
+        provider: async () => {
+          ranDuringHighPriority = true;
+          return 'Aarav hits 1.';
+        }
+      });
+
+      try {
+        const hpPromise = runWithHighPriority(() => highGate);
+        qPrio.enqueue({
+          matchId: 'demo',
+          ball: { seq: 50, over: 0, ballInOver: 1, batter: 'Aarav', bowler: 'Sandeep', runsBat: 1, extras: 0, wicket: false }
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        expect(ranDuringHighPriority).toBe(false);
+        releaseHigh();
+        await hpPromise;
+        await new Promise((r) => setTimeout(r, 180));
+        expect(ranDuringHighPriority).toBe(true);
+      } finally {
+        qPrio.stop();
+      }
+
+      // 5. Groq 429 cooldown triggers template fallback cleanly (no repeated calls)
+      resetAllLlmCooldowns();
+      process.env.GEMINI_API_KEY = '';
+      process.env.GROQ_API_KEY = 'fake-groq-key';
+      resetConfigCache();
+      let groqHits = 0;
+      global.fetch = async () => {
+        groqHits += 1;
+        return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429 });
+      };
+      const fb1 = await askMatch({ matchId: CLASSIC_MATCH_ID, question: 'What is the score?' });
+      const fb2 = await askMatch({ matchId: CLASSIC_MATCH_ID, question: 'What is the score?' });
+      expect(fb1.source).toBe('template');
+      expect(fb2.source).toBe('template');
+      expect(isGroqCoolingDown()).toBe(true);
+      expect(groqHits).toBe(1); // second request skipped Groq during cooldown!
+    } finally {
+      global.fetch = prevFetch;
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroq;
+      resetAllLlmCooldowns();
+      resetConfigCache();
+    }
+  });
+
+  it('uses openai/gpt-oss-20b with low reasoning_effort and generous tokens, skips AI with 0 viewers, batches 1 call per over, and keeps local 422 abuse filter active when both providers fail', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { callGroqText, resetAllLlmCooldowns } = await import('../src/ai/llm.js');
+    const prevFetch = global.fetch;
+    const prevGroq = process.env.GROQ_API_KEY;
+    const prevModel = process.env.GROQ_MODEL;
+
+    try {
+      // 1. Verify openai/gpt-oss-20b request shape
+      resetAllLlmCooldowns();
+      process.env.GROQ_API_KEY = 'fake-groq-key';
+      delete process.env.GROQ_MODEL;
+      resetConfigCache();
+
+      let capturedBody = null;
+      global.fetch = async (_url, init) => {
+        capturedBody = JSON.parse(init.body);
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }), { status: 200 });
+      };
+      await callGroqText({ prompt: 'test', jsonMode: true, task: 'commentary_batch' });
+      expect(capturedBody.model).toBe('openai/gpt-oss-20b');
+      expect(capturedBody.reasoning_effort).toBe('low');
+      expect(capturedBody.max_completion_tokens).toBeGreaterThanOrEqual(1024);
+
+      // 2. Viewer-gated & 1 request per over
+      const events = new EventEmitter();
+      const emitted = [];
+      events.on('commentary', (c) => emitted.push(c));
+
+      let viewers = 0;
+      let batchCalls = 0;
+      const worker = startCommentaryWorker({
+        events,
+        aiPerMinute: 30,
+        flushOnOverComplete: true,
+        batchSize: 12,
+        batchWaitMs: 0,
+        getViewerCount: () => viewers,
+        persistFn: async () => {},
+        batchProvider: async ({ items }) => {
+          batchCalls += 1;
+          const out = {};
+          for (const it of items) {
+            out[String(it.seq)] = `Ball ${it.facts.delivery}: ${it.facts.batter} scores ${it.facts.totalRunsOnBall}.`;
+          }
+          return JSON.stringify(out);
+        }
+      });
+
+      try {
+        // 0 viewers -> immediate templates, ZERO LLM calls
+        events.emit('ball', {
+          matchId: 'demo',
+          ball: { seq: 1, over: 0, ballInOver: 1, legal: true, batter: 'Aarav', bowler: 'Sandeep', runsBat: 4, extras: 0, wicket: false }
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        expect(batchCalls).toBe(0);
+        expect(emitted).toHaveLength(1);
+        expect(emitted[0].source).toBe('template');
+
+        // 1 viewer connected -> balls 1..5 emit immediate templates (0 LLM calls),
+        // then ball 6 triggers ONE batch call and upgrades every ball to AI!
+        viewers = 1;
+        for (let b = 1; b <= 5; b++) {
+          events.emit('ball', {
+            matchId: 'demo',
+            ball: { seq: 10 + b, over: 1, ballInOver: b, legal: true, batter: 'Aarav', bowler: 'Sandeep', runsBat: 1, extras: 0, wicket: false }
+          });
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        expect(batchCalls).toBe(0);
+        const immediateTemplates = emitted.filter((e) => e.seq >= 11 && e.seq <= 15);
+        expect(immediateTemplates).toHaveLength(5);
+        expect(immediateTemplates.every((e) => e.source === 'template')).toBe(true);
+
+        events.emit('ball', {
+          matchId: 'demo',
+          ball: { seq: 16, over: 1, ballInOver: 6, legal: true, batter: 'Aarav', bowler: 'Sandeep', runsBat: 4, extras: 0, wicket: false }
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        expect(batchCalls).toBe(1);
+        const latestBySeq = new Map(
+          emitted.filter((e) => e.seq >= 11 && e.seq <= 16).map((e) => [e.seq, e])
+        );
+        expect(latestBySeq.size).toBe(6);
+        expect(Array.from(latestBySeq.values()).every((e) => e.source === 'ai')).toBe(true);
+      } finally {
+        worker.stop();
+      }
+
+      // 3. When BOTH providers fail, local word filter still blocks obvious abuse (HTTP 422)!
+      const signup = await request(app).post('/api/auth/signup').send({
+        email: `abuse-check-${Date.now()}@example.com`,
+        password: 'Password123!',
+        name: 'Abuse Checker'
+      });
+      const prevMode = process.env.MODERATION_AI_FAIL_MODE;
+      const prevGemini = process.env.GEMINI_API_KEY;
+      try {
+        process.env.GEMINI_API_KEY = '';
+        process.env.GROQ_API_KEY = '';
+        for (const failMode of ['local_fallback', 'closed']) {
+          process.env.MODERATION_AI_FAIL_MODE = failMode;
+          const chatRes = await request(app)
+            .post(`/api/matches/${DEMO_MATCH_ID}/chat`)
+            .set('Authorization', `Bearer ${signup.body.token}`)
+            .send({ text: 'fuck you idiot' });
+          expect(chatRes.status).toBe(422);
+          expect(chatRes.body.code).toBe('MODERATION_BLOCKED');
+        }
+      } finally {
+        if (prevMode === undefined) delete process.env.MODERATION_AI_FAIL_MODE;
+        else process.env.MODERATION_AI_FAIL_MODE = prevMode;
+        if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevGemini;
+      }
+    } finally {
+      global.fetch = prevFetch;
+      if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroq;
+      if (prevModel === undefined) delete process.env.GROQ_MODEL;
+      else process.env.GROQ_MODEL = prevModel;
+      resetAllLlmCooldowns();
+      resetConfigCache();
+    }
+  });
 });
