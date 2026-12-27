@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createApp } from './app.js';
 import { getConfig } from './config.js';
 import { connectDb, disconnectDb } from './db/connect.js';
@@ -69,6 +70,25 @@ async function main() {
   const server = http.createServer(app);
   wsHub = attachWebSocketHub(server);
 
+  // Event-loop lag monitor (built-in node:perf_hooks, zero deps) to diagnose WAN tail spikes.
+  const elHistogram = monitorEventLoopDelay({ resolution: 20 });
+  elHistogram.enable();
+  const elTimer = setInterval(() => {
+    const maxLagMs = Number((elHistogram.max / 1e6).toFixed(1));
+    const p95LagMs = Number((elHistogram.percentile(95) / 1e6).toFixed(1));
+    const meanLagMs = Number((elHistogram.mean / 1e6).toFixed(1));
+    elHistogram.reset();
+    if (maxLagMs >= 250) {
+      logger.warn('event_loop_lag', {
+        maxLagMs,
+        p95LagMs,
+        meanLagMs,
+        wsClients: wsHub?.getClientCount() ?? 0
+      });
+    }
+  }, 10_000);
+  elTimer.unref();
+
   server.listen(config.PORT, '0.0.0.0', () => {
     logger.info('Krikbuzz Live server started', {
       port: config.PORT,
@@ -81,6 +101,8 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info('Shutting down gracefully', { signal });
+    clearInterval(elTimer);
+    elHistogram.disable();
     await leaderElector.stop().catch(() => {});
     simulator.stop();
     stopPredictionScorer();

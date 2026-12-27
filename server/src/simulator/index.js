@@ -222,6 +222,9 @@ export class MatchSimulator {
   }
 
   async #emitSingleBall() {
+    const hrMs = (startNs) => Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(1));
+    const totalStartNs = process.hrtime.bigint();
+
     let match = await Match.findById(this.matchId).lean();
     if (!match) {
       throw new Error(`Match "${this.matchId}" does not exist`);
@@ -264,7 +267,9 @@ export class MatchSimulator {
     const maxLegalBalls = oversLimit * 6;
     const innings = match.currentInnings === 2 ? 2 : 1;
 
+    const dbReadStartNs = process.hrtime.bigint();
     const cycleBalls = await Ball.find({ matchId: this.matchId, cycle }).sort({ seq: 1 }).lean();
+    const dbReadMs = hrMs(dbReadStartNs);
 
     const battingTeam = innings === 1 ? match.teams.innings1Team : match.teams.innings2Team;
     const bowlingTeam = innings === 1 ? match.teams.innings2Team : match.teams.innings1Team;
@@ -276,14 +281,17 @@ export class MatchSimulator {
 
     // 0. Atomically lock the target over across all instances BEFORE inserting its first ball
     //    so concurrent prediction submissions serialize cleanly against ball delivery.
+    const lockStartNs = process.hrtime.bigint();
     await lockOverForBall({
       matchId: this.matchId,
       cycleId,
       innings,
       over: st.over
     });
+    const lockMs = hrMs(lockStartNs);
 
     // 1. Persist BEFORE broadcasting (atomic seq via $inc + guarded insert retry).
+    const dbWriteStartNs = process.hrtime.bigint();
     const ball = await appendBallAtomic(this.matchId, {
       cycle,
       cycleId,
@@ -301,14 +309,18 @@ export class MatchSimulator {
       wicketKind,
       dismissed
     });
+    const dbWriteMs = hrMs(dbWriteStartNs);
 
+    const scorecardStartNs = process.hrtime.bigint();
     const allCycleBalls = [...cycleBalls, ball];
     const scorecard = computeScorecard(allCycleBalls, {
       target: match.target,
       oversLimit
     });
+    const scorecardMs = hrMs(scorecardStartNs);
 
     // 2. Broadcast immediately via EventEmitter (nothing slow sits before broadcast!).
+    const broadcastStartNs = process.hrtime.bigint();
     const serverTs = Date.now();
     matchEvents.emit('ball', {
       matchId: this.matchId,
@@ -316,8 +328,10 @@ export class MatchSimulator {
       scorecard,
       serverTs
     });
+    const broadcastMs = hrMs(broadcastStartNs);
 
     // 3. Advance innings / match lifecycle after broadcast.
+    const postEmitStartNs = process.hrtime.bigint();
     if (outcome.legal && st.ballInOver === 6) {
       await markOverCompleted({
         matchId: this.matchId,
@@ -368,6 +382,24 @@ export class MatchSimulator {
         cycleId,
         resultText,
         balls: allCycleBalls
+      });
+    }
+
+    const postEmitMs = hrMs(postEmitStartNs);
+    const totalMs = hrMs(totalStartNs);
+    if (process.env.NODE_ENV !== 'test' && (totalMs >= 500 || broadcastMs >= 50 || ball.seq % 10 === 0)) {
+      const level = totalMs >= 1000 || broadcastMs >= 100 ? 'warn' : 'info';
+      logger[level]('ball_timing', {
+        matchId: this.matchId,
+        seq: ball.seq,
+        cycleBalls: cycleBalls.length,
+        dbReadMs,
+        lockMs,
+        dbWriteMs,
+        scorecardMs,
+        broadcastMs,
+        postEmitMs,
+        totalMs
       });
     }
 

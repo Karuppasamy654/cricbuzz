@@ -19,6 +19,7 @@ const DEFAULT_REPLAY_HIGH_WATER_MARK = 256 * 1024; // 256 KiB (replay drain paus
 const DEFAULT_REPLAY_DRAIN_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUFFER_ITEMS = 1000;
 const DEFAULT_RECENT_COUNT = 20;
+const REPLAY_YIELD_EVERY = 50;
 
 /**
  * Parses `since` query parameter: non-integers, negative values, or missing
@@ -411,6 +412,8 @@ export class MatchWebSocketHub {
       // Single overall deadline shared across the entire replay & buffer drain
       // so a trickling slow consumer cannot reset the timeout indefinitely.
       const replayDeadline = Date.now() + this.replayDrainTimeoutMs;
+      const replayStartedNs = process.hrtime.bigint();
+      let replayedCount = 0;
 
       // Step 3 & 4: If `since` was omitted, send the most recent 20 balls ascending;
       // otherwise stream all balls with seq > since in bounded cursor batches of 500.
@@ -468,6 +471,7 @@ export class MatchWebSocketHub {
           if (!batch || batch.length === 0) break;
 
           let advanced = false;
+          let sinceLastYield = 0;
           for (const ball of batch) {
             if (client.closed || ws.readyState !== WebSocket.OPEN) {
               this.#removeClient(client);
@@ -480,7 +484,16 @@ export class MatchWebSocketHub {
             if (!(await this.#sendReplayWithBackpressure(client, payload, replayDeadline))) return;
             client.lastSentSeq = ball.seq;
             cursor = ball.seq;
+            replayedCount += 1;
+            sinceLastYield += 1;
             advanced = true;
+
+            // Yield periodically inside large batches so heartbeats/live broadcasts
+            // are never starved even when bufferedAmount stays below the drain mark.
+            if (sinceLastYield >= REPLAY_YIELD_EVERY) {
+              sinceLastYield = 0;
+              await new Promise((resolve) => setImmediate(resolve));
+            }
           }
 
           // Stop if legacy single-shot fetcher was used, final partial batch reached,
@@ -516,6 +529,17 @@ export class MatchWebSocketHub {
 
       // Step 6: Switch cleanly to live streaming mode.
       client.mode = 'live';
+      const replayMs = Number((Number(process.hrtime.bigint() - replayStartedNs) / 1e6).toFixed(1));
+      if (process.env.NODE_ENV !== 'test' && replayMs >= 1000) {
+        logger.warn('ws_replay_slow', {
+          matchId,
+          since,
+          sinceOmitted,
+          replayedCount,
+          replayMs,
+          bufferedAmount: ws.bufferedAmount
+        });
+      }
     } catch (err) {
       logger.error('WebSocket replay handoff failed', {
         matchId,
@@ -540,6 +564,7 @@ export class MatchWebSocketHub {
     const payload = serializeBallMessage(ball, serverTs);
     const fanOutStartNs = process.hrtime.bigint();
     let sentCount = 0;
+    let maxBufferedAmount = 0;
 
     for (const client of Array.from(room)) {
       if (client.closed || client.ws.readyState !== WebSocket.OPEN) {
@@ -559,14 +584,27 @@ export class MatchWebSocketHub {
       }
 
       if (ball.seq <= client.lastSentSeq) continue;
+      if (client.ws.bufferedAmount > maxBufferedAmount) {
+        maxBufferedAmount = client.ws.bufferedAmount;
+      }
       if (this.#sendWithBackpressure(client, payload)) {
         client.lastSentSeq = ball.seq;
         sentCount += 1;
       }
     }
 
-    const fanOutMs = Number(process.hrtime.bigint() - fanOutStartNs) / 1e6;
-    this.lastFanOutStats = { matchId, seq: ball.seq, sentCount, fanOutMs };
+    const fanOutMs = Number((Number(process.hrtime.bigint() - fanOutStartNs) / 1e6).toFixed(1));
+    this.lastFanOutStats = { matchId, seq: ball.seq, sentCount, fanOutMs, maxBufferedAmount };
+    if (process.env.NODE_ENV !== 'test' && fanOutMs >= 50) {
+      logger.warn('ws_fanout_slow', {
+        matchId,
+        seq: ball.seq,
+        roomSize: room.size,
+        sentCount,
+        fanOutMs,
+        maxBufferedAmount
+      });
+    }
   }
 
   /**
